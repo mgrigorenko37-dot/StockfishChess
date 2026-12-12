@@ -159,6 +159,7 @@ async def api_me(u: TgUser = Depends(current_user)):
         "ok": True, "id": u.id, "name": u.name, "elo": elo,
         "position": int(pos or 0) + 1, "players": int(total or 0),
         "balance_cents": bal, "locked_cents": locked,
+        "held_cents": await __import__("app.core.escrow", fromlist=["x"]).held_cents(u.id),
         "games": games, "wins": wins, "draws": draws, "losses": games - wins - draws,
         "win_streak": streak, "rating_pool": get_rating_pool(elo),
         **seasonal,   # level, calibration, season, awards, season_history
@@ -635,6 +636,31 @@ async def api_admin_report_resolve(rid: int, body: ReportResolveIn, a: TgUser = 
     return _out(res, 409)
 
 
+class HoldIn(BaseModel):
+    action: str   # pay | refund
+
+
+@app.get("/api/app/admin/holds")
+async def api_admin_holds(a: TgUser = Depends(admin_user)):
+    from app.core import escrow
+    return await escrow.list_review()
+
+
+@app.post("/api/app/admin/holds/{match_id}")
+async def api_admin_hold_decide(match_id: str, body: HoldIn, a: TgUser = Depends(admin_user)):
+    from app.core import escrow
+    res = await escrow.decide(match_id, body.action, a.id)
+    if res.get("ok"):
+        print(f"[Admin] {a.id}: выигрыш по партии {match_id} — {body.action}")
+    return _out(res)
+
+
+@app.get("/api/app/admin/collusion")
+async def api_admin_collusion(a: TgUser = Depends(admin_user)):
+    from app.core import escrow
+    return {"ok": True, "items": await escrow.scan_pairs()}
+
+
 @app.get("/api/app/admin/ml")
 async def api_admin_ml(a: TgUser = Depends(admin_user)):
     return await ml_detector.status()
@@ -661,12 +687,13 @@ class TournamentIn(BaseModel):
     announce: bool = False
     verified_only: bool = False
     league: Optional[str] = None
+    start_at: Optional[str] = None   # точная дата и время старта, ISO в UTC
 
 
 @app.post("/api/app/admin/tournaments")
 async def api_admin_tournament_create(body: TournamentIn, a: TgUser = Depends(admin_user)):
     res = await tournaments.create(a.id, body.title, body.tc, body.entry_cents, body.max_players, body.start_in_min, body.announce,
-                                   body.verified_only, body.league)
+                                   body.verified_only, body.league, body.start_at)
     if res.get("ok"):
         print(f"[Admin] {a.id} создал турнир {res['id']} «{body.title}» (Mini App)")
     return _out(res)
