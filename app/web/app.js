@@ -294,8 +294,10 @@ function fitBoard() {
   const gap = 8 * 4;
 
   const freeH = Math.max(120, Math.floor(window.innerHeight - (hHeader + hTop + hStatus + hBottom + hControls + pad + gap + 8 + 2)));
-  const maxW = Math.floor(window.innerWidth * 0.92);
+  const maxW = Math.min(Math.floor(window.innerWidth * 0.92), 880);
   const size = Math.min(freeH, maxW);
+  // На широком экране панели игроков и кнопки тянутся по ширине доски
+  app.style.maxWidth = Math.max(560, size + 40) + 'px';
 
   const el = document.getElementById('board');
   el.style.width = size + 'px';
@@ -433,7 +435,15 @@ function connect() {
   ws.onopen = () => { console.log("WebSocket connected."); };
 
   ws.onmessage = e => {
-    const msg = JSON.parse(e.data);
+    let msg = JSON.parse(e.data);
+    // Сервер шлёт «ended» дважды: сначала с выигрышем и балансом, затем короткое.
+    // Короткое не должно затирать первое — иначе игрок не видит, сколько выиграл.
+    if (msg.type === 'ended') {
+      if (isEnded && window.__endMsg && msg.payout === undefined && msg.new_balance === undefined) {
+        msg = Object.assign({}, window.__endMsg);
+      }
+      window.__endMsg = msg;
+    }
 
     if (msg.type === 'game_start' || msg.type === 'game_resume') {
       console.log('[WS] Получен game_start/resume, игра начинается!');
