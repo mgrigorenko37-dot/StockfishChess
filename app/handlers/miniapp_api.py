@@ -64,6 +64,8 @@ async def current_user(request: Request) -> TgUser:
     except ValueError as e:
         raise HTTPException(status_code=401, detail=f"auth:{e}")
     await ensure_user(info["id"], info["name"])
+    from app.core import presence
+    await presence.mark(info["id"])
     return TgUser(info["id"], info["name"], info["username"])
 
 
@@ -96,6 +98,11 @@ class _ChatShim:
         self.uid = int(uid)
 
     async def answer(self, text, **kw):
+        # Игрок в приложении и видит поиск на экране — в чат не пишем
+        from app.core import presence
+        if await presence.in_app(self.uid):
+            import types as _t
+            return _t.SimpleNamespace(chat=_t.SimpleNamespace(id=self.uid), message_id=None)
         return await bot.send_message(self.uid, text, **kw)
 
 
@@ -152,9 +159,11 @@ async def api_me(u: TgUser = Depends(current_user)):
         "balance_cents": bal, "locked_cents": locked,
         "games": games, "wins": wins, "draws": draws, "losses": games - wins - draws,
         "win_streak": streak, "rating_pool": get_rating_pool(elo),
+        "crypto": __import__("app.core.cryptopay", fromlist=["x"]).enabled(),
         "limits": {"min_deposit_cents": MIN_DEPOSIT_CENTS, "min_withdraw_cents": MIN_WITHDRAW_CENTS,
                    "min_stake_cents": MIN_STAKE_CENTS, "commission_bps": COMMISSION_BPS},
         "ban": await ban_reason(u.id),
+        "trust": await __import__("app.core.trust", fromlist=["x"]).status(u.id),
         "bot_username": bh.BOT_USERNAME or "",
         "is_admin": bh._is_admin(u.id),
     }
@@ -178,8 +187,10 @@ async def api_top(scope: str = "all", u: TgUser = Depends(current_user)):
         pos = await conn.fetchval("SELECT COUNT(*) FROM users WHERE elo > $1 AND is_banned = 0", elo)
     finally:
         await db_release(conn)
+    from app.core import trust
+    b = await trust.badges([r["tg_id"] for r in rows])
     return {"ok": True, "scope": scope,
-            "players": [{"name": r["username"] or "Игрок", "elo": r["elo"], "me": r["tg_id"] == u.id} for r in rows],
+            "players": [{"name": r["username"] or "Игрок", "elo": r["elo"], "me": r["tg_id"] == u.id, "badge": b.get(r["tg_id"])} for r in rows],
             "me": {"elo": elo, "position": int(pos or 0) + 1}}
 
 
@@ -208,6 +219,32 @@ async def api_deposit(body: AmountIn, u: TgUser = Depends(current_user)):
     return res if res["ok"] else fail(res["error"], **{k: v for k, v in res.items() if k not in ("ok", "error")})
 
 
+@app.get("/api/app/deposit/{txid}")
+async def api_deposit_status(txid: str, u: TgUser = Depends(current_user)):
+    from app.core import cryptopay
+    return _out(await cryptopay.deposit_status(u.id, txid))
+
+
+@app.post("/api/cryptopay/webhook")
+async def cryptopay_webhook(request: Request):
+    """Вебхук Crypto Pay: принимается только с верной подписью."""
+    from app.core import cryptopay
+    body = await request.body()
+    if not await cryptopay.handle_webhook(body, request.headers.get("crypto-pay-api-signature")):
+        return JSONResponse({"ok": False}, status_code=401)
+    return {"ok": True}
+
+
+class SelfLimitIn(BaseModel):
+    cents: Optional[int] = None
+
+
+@app.post("/api/app/limits/self")
+async def api_self_limit(body: SelfLimitIn, u: TgUser = Depends(current_user)):
+    from app.core import trust
+    return _out(await trust.set_self_limit(u.id, body.cents))
+
+
 @app.post("/api/app/withdraw")
 async def api_withdraw(body: AmountIn, u: TgUser = Depends(current_user)):
     res = await bh.create_withdraw_request(u.id, body.cents)
@@ -219,12 +256,17 @@ async def api_withdraw(body: AmountIn, u: TgUser = Depends(current_user)):
 class PlayIn(BaseModel):
     tc: str
     stake_cents: int = 0
+    verified_only: bool = False
 
 
 async def _check_stake(uid: str, stake: int):
     if stake < 0 or 0 < stake < MIN_STAKE_CENTS:
         return fail("bad_stake", min_cents=MIN_STAKE_CENTS)
     if stake > 0:
+        from app.core import trust
+        top = await trust.max_stake(uid)
+        if stake > top:
+            return fail("stake_limit", max_cents=top)
         bal, _ = await get_balance(uid)
         if bal < stake:
             return fail("insufficient_funds", balance_cents=bal)
@@ -259,11 +301,15 @@ async def api_search(body: PlayIn, u: TgUser = Depends(current_user)):
     bad = await _check_stake(u.id, body.stake_cents)
     if bad:
         return bad
+    if body.verified_only:
+        from app.core import trust
+        if (await trust.status(u.id))["badge"] not in ("verified", "admin"):
+            return fail("need_badge")
     _, key, _ = await _find_in_pool(u.id)
     if key:
         return {"ok": True, "state": "queued", "already": True}
     try:
-        await bh.start_matchmaking_with_stake(_ChatShim(u.id), _UserShim(u), u.id, body.stake_cents, body.tc)
+        await bh.start_matchmaking_with_stake(_ChatShim(u.id), _UserShim(u), u.id, body.stake_cents, body.tc, verified_only=body.verified_only)
     except Exception as e:
         # Чаще всего: пользователь ни разу не писал боту, и бот не может прислать сообщение.
         print(f"[MiniApp] Ошибка поиска для {u.id}: {e}")
@@ -315,8 +361,10 @@ async def _status(u: TgUser) -> dict:
         return {"ok": True, "state": "idle"}
 
     color = "white" if row["white_tg_id"] == u.id else "black"
+    from app.core import trust
+    opp_id = row["black_tg_id"] if color == "white" else row["white_tg_id"]
     opp = {"name": (row["b_name"] if color == "white" else row["w_name"]) or "Игрок",
-           "elo": row["b_elo"] if color == "white" else row["w_elo"]}
+           "elo": row["b_elo"] if color == "white" else row["w_elo"], "badge": (await trust.badges([opp_id])).get(opp_id)}
     base = {"match_id": row["match_id"], "color": color, "opponent": opp,
             "base_sec": row["base_sec"], "inc_sec": row["inc_sec"], "stake_cents": row["stake_cents"]}
 
@@ -585,11 +633,13 @@ class TournamentIn(BaseModel):
     max_players: int
     start_in_min: int
     announce: bool = False
+    verified_only: bool = False
 
 
 @app.post("/api/app/admin/tournaments")
 async def api_admin_tournament_create(body: TournamentIn, a: TgUser = Depends(admin_user)):
-    res = await tournaments.create(a.id, body.title, body.tc, body.entry_cents, body.max_players, body.start_in_min, body.announce)
+    res = await tournaments.create(a.id, body.title, body.tc, body.entry_cents, body.max_players, body.start_in_min, body.announce,
+                                   body.verified_only)
     if res.get("ok"):
         print(f"[Admin] {a.id} создал турнир {res['id']} «{body.title}» (Mini App)")
     return _out(res)
@@ -606,6 +656,34 @@ async def api_admin_tournament_cancel(tid: int, a: TgUser = Depends(admin_user))
     if res.get("ok"):
         print(f"[Admin] {a.id} отменил турнир {tid} (Mini App)")
     return _out(res, 409)
+
+
+@app.get("/api/app/admin/cryptopay")
+async def api_admin_cryptopay(a: TgUser = Depends(admin_user)):
+    from app.core import cryptopay
+    return await cryptopay.admin_status()
+
+
+class FlagIn(BaseModel):
+    on: bool
+
+
+@app.post("/api/app/admin/player/{tg_id}/gold")
+async def api_admin_gold(tg_id: str, body: FlagIn, a: TgUser = Depends(admin_user)):
+    from app.core import trust
+    res = await trust.set_admin_verified(tg_id, body.on)
+    if res.get("ok"):
+        print(f"[Admin] {a.id} {'выдал' if body.on else 'снял'} золотую галочку игроку {tg_id} (Mini App)")
+    return _out(res)
+
+
+@app.post("/api/app/admin/payouts")
+async def api_admin_payouts(body: FlagIn, a: TgUser = Depends(admin_user)):
+    """Рубильник: on=True — автовыводы остановлены, все выводы идут на проверку."""
+    from app.core import trust
+    await trust.set_setting("payouts_paused", bool(body.on))
+    print(f"[Admin] {a.id} {'остановил' if body.on else 'возобновил'} автовыводы (Mini App)")
+    return {"ok": True, "paused": bool(body.on)}
 
 
 @app.get("/api/app/admin/wallet")

@@ -76,6 +76,80 @@ async def _get_player_cpl_stats(conn: asyncpg.Connection, tg_id: Optional[str]) 
         return stats_row['avg_cpl'], stats_row['game_count']
     return None, 0
 
+BOT_DESCRIPTION = (
+    "♟ Шахматы прямо в Telegram — без скачиваний и регистрации.\n\n"
+    "⚔️ Рейтинговые партии: соперник вашего уровня за секунды\n"
+    "🏆 Турниры с призовым фондом\n"
+    "💰 Партии на ставки от $0.50 — выигрыш сразу на баланс\n"
+    "🤖 Тренировка со Stockfish\n"
+    "🤝 Вызов другу одной ссылкой\n\n"
+    "🛡 Честная игра: каждую партию проверяет шахматный движок.\n\n"
+    "Нажмите «Старт» — и через минуту вы за доской."
+)
+BOT_SHORT_DESCRIPTION = "Шахматы в Telegram: рейтинг ELO, турниры с призами, партии на ставки и тренировка со Stockfish."
+
+
+async def welcome_text(user) -> str:
+    """Приветствие после «Старт»: новичку — что умеет игра, вернувшемуся — его рейтинг и место."""
+    from html import escape
+    uid = str(user.id)
+    name = escape(user.first_name or "друг")
+    stats = None
+    conn = await db_connect()
+    try:
+        stats = await conn.fetchrow(
+            """SELECT u.elo,
+                      (SELECT COUNT(*) FROM games g WHERE (g.white_tg_id = u.tg_id OR g.black_tg_id = u.tg_id)
+                          AND g.result IN ('white','black','draw') AND COALESCE(g.is_bot_game, FALSE) = FALSE) AS games,
+                      (SELECT COUNT(*) + 1 FROM users x WHERE x.elo > u.elo) AS place,
+                      (SELECT COUNT(*) FROM tournaments t WHERE t.status = 'registration') AS open_tours
+               FROM users u WHERE u.tg_id = $1""", uid)
+    except Exception as e:
+        print(f"[Start] Не удалось получить статистику {uid}: {e}")
+    finally:
+        await db_release(conn)
+    tours = int(stats["open_tours"] or 0) if stats else 0
+    tour_line = f"\n\n🏆 Открыта запись в турнир{'ы' if tours > 1 else ''}: {tours} — загляните в «Турниры»." if tours else ""
+    if stats and int(stats["games"] or 0) > 0:
+        text = (f"♟ <b>С возвращением, {name}!</b>\n\n"
+                f"Ваш рейтинг <b>{stats['elo']}</b> · {stats['place']}-е место · партий: {stats['games']}.\n"
+                f"Готовы к новой партии? Жмите «Играть».{tour_line}")
+    else:
+        text = (f"♟ <b>{name}, добро пожаловать в шахматный клуб!</b>\n\n"
+                "Всё — прямо в Telegram, без скачиваний:\n\n"
+                "⚔️ <b>Рейтинговые партии</b> — соперник вашего уровня за секунды, ELO растёт с каждой победой\n"
+                "🏆 <b>Турниры</b> — олимпийская сетка и призовой фонд\n"
+                "💰 <b>Игра на ставки</b> — от $0.50, выигрыш сразу на баланс\n"
+                "🤖 <b>Тренировка со Stockfish</b> — без ставок и рейтинга\n"
+                "🤝 <b>Вызов другу</b> — одна ссылка, и партия началась\n\n"
+                "🛡 Здесь играют честно: каждую партию проверяет движок, нарушителей мы баним."
+                f"{tour_line}\n\n"
+                "Начинайте с кнопки «Играть» 👇")
+    if _is_admin(user.id):
+        text += "\n\n👑 Админ-раздел — в меню приложения."
+    return text
+
+
+@router.message(F.contact)
+async def on_contact(m: types.Message):
+    """Подтверждение номера: Mini App вызывает requestContact, Telegram присылает контакт боту."""
+    from app.core import trust
+    from app.core.keyboard_policy import play_keyboard
+    c = m.contact
+    if not c or c.user_id != m.from_user.id:
+        await m.answer("Нужен ваш собственный номер — подтвердите его кнопкой в приложении: Профиль → Верификация.")
+        return
+    res = await trust.verify_phone(str(m.from_user.id), c.phone_number)
+    if not res["ok"]:
+        await m.answer("⚠️ Этот номер уже привязан к другому аккаунту. Один номер — один аккаунт: так мы защищаем ставки от мультиаккаунтов.")
+        return
+    st = res["status"]
+    left = [x["text"] + (f" ({x['progress']})" if x.get("progress") else "") for x in st["checklist"] if not x["done"]]
+    text = ("✅ <b>Номер подтверждён.</b>\n\n" + ("✔ Синяя галочка уже ваша — лимиты повышены!" if st["badge"] else
+            "До синей галочки ✔ осталось:\n" + "\n".join("• " + t for t in left)))
+    await m.answer(text, reply_markup=play_keyboard("♟ Открыть профиль", "profile"))
+
+
 class _NotEnough(Exception):
     """Не хватает денег на ставку при входе по приглашению."""
 
@@ -271,8 +345,18 @@ async def on_start_unified(m: types.Message, command: Optional[CommandObject] = 
             # ✅ ИСПРАВЛЕНИЕ: Используем правильные токены для ссылок
             kb_joiner = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"♟ Играть {my_color_text}", url=game_link(mid, token=token))]])
             stake_text = f"\n💰 Ставка: ${_to_usd(stake_cents)}" if stake_cents > 0 else ""
-            await m.answer(f"✅ Вы присоединились к игре против {creator_name}!{stake_text}\nВы играете **{my_color_text}**.", reply_markup=kb_joiner)
-            await bot.send_message(int(creator_id), f"✅ {joiner_name} присоединился к вашей игре (ID: `{mid}`)!\nОн играет **{opponent_color_text}**.{stake_text}\n\nИгра начинается!")
+            await m.answer(f"✅ Вы приняли вызов {creator_name}!{stake_text}\nВы играете <b>{my_color_text.lower()}</b> — жмите, чтобы начать.", reply_markup=kb_joiner)
+            from app.core import presence
+            creator_match = ACTIVE_MATCHES_IN_MEMORY.get(mid)
+            if not (await presence.in_app(creator_id) or (creator_match and presence.on_game_page(creator_match, creator_id))):
+                c_conn = await db_connect()
+                try:
+                    c_token = await c_conn.fetchval(
+                        "SELECT CASE WHEN white_tg_id = $2 THEN white_token ELSE black_token END FROM games WHERE match_id = $1", mid, str(creator_id))
+                finally:
+                    await db_release(c_conn)
+                await bot.send_message(int(creator_id), f"✅ {joiner_name} принял ваш вызов и играет {opponent_color_text.lower()}.{stake_text}",
+                                       reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="♟ К партии", url=game_link(mid, token=c_token))]]))
         except Exception as e:
             print(f"[TG Error] Не смог уведомить игроков о старте приватной игры {mid}: {e}")
 
@@ -280,12 +364,7 @@ async def on_start_unified(m: types.Message, command: Optional[CommandObject] = 
         # --- Обычный /start: всё управление в Mini App, в чате одна кнопка ---
         print("[TG] /start (normal) from", m.from_user.id)
         from app.core.keyboard_policy import play_keyboard
-        text = ("♟️ <b>Шахматы</b>\n\n"
-                "Рейтинговые партии, игра с ботом, вызов другу, кошелёк и рейтинг — всё в приложении.\n\n"
-                "⚠️ Начиная игру, вы соглашаетесь с правилами честной игры.")
-        if _is_admin(m.from_user.id):
-            text += "\n\n👑 Админ-раздел — в меню приложения."
-        await m.answer(text, reply_markup=play_keyboard())
+        await m.answer(await welcome_text(m.from_user), reply_markup=play_keyboard("♟ Играть"))
 
 # --- Обработчики кнопок главного меню ---
 @router.callback_query(F.data == "cmd_new")
@@ -628,9 +707,16 @@ async def cb_wallet_start_deposit(m: types.Message, state: FSMContext):
     await state.set_state(FSMStates.waiting_for_deposit_amount)
 
 async def create_deposit_request(user_id: str, cents: int) -> dict:
-    """Ядро заявки на пополнение (бот и Mini App)."""
+    """Ядро заявки на пополнение (бот и Mini App). С Crypto Pay — сразу счёт на оплату."""
+    from app.core import cryptopay
+    if cryptopay.enabled():
+        return await cryptopay.create_deposit(user_id, cents)
     if cents < MIN_DEPOSIT_CENTS:
         return {"ok": False, "error": "min_deposit", "min_cents": MIN_DEPOSIT_CENTS}
+    from app.core import trust
+    bad = await trust.check_deposit(user_id, cents)
+    if bad:
+        return bad
     txid = await create_tx(user_id, "deposit", cents, status="pending", comment="payment_pending")
     if ADMIN_TG_ID:
         kb = InlineKeyboardMarkup(inline_keyboard=[[
@@ -667,6 +753,13 @@ async def on_deposit_amount(m: types.Message, state: FSMContext):
 
     await state.clear()
     res = await create_deposit_request(str(m.from_user.id), cents)
+    if not res.get("ok"):
+        await m.answer("Не удалось создать счёт. Попробуйте в приложении: «Кошелёк» → «Пополнить».")
+        return
+    if res.get("pay_url"):
+        await m.answer(f"💳 Счёт на {_to_usd(cents)} готов. Оплатите в @CryptoBot (USDT, TON или BTC) — баланс пополнится автоматически.",
+                       reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💳 Оплатить", url=res["pay_url"])]]))
+        return
     await m.answer(
         f"✅ Заявка на пополнение создана.\n"
         f"ID: <code>{res['txid']}</code>\n"
@@ -683,12 +776,20 @@ async def cb_wallet_start_withdraw(m: types.Message, state: FSMContext):
     await state.set_state(FSMStates.waiting_for_withdraw_amount)
 
 async def create_withdraw_request(user_id: str, cents: int) -> dict:
-    """Ядро заявки на вывод (бот и Mini App): замораживает сумму и уведомляет админа."""
+    """Ядро заявки на вывод (бот и Mini App): замораживает сумму и уведомляет админа.
+    С Crypto Pay — автоматический перевод в @CryptoBot в пределах лимитов."""
+    from app.core import cryptopay
+    if cryptopay.enabled():
+        return await cryptopay.request_withdraw(user_id, cents)
     if cents < MIN_WITHDRAW_CENTS:
         return {"ok": False, "error": "min_withdraw", "min_cents": MIN_WITHDRAW_CENTS}
     bal, _ = await get_balance(user_id)
     if bal < cents:
         return {"ok": False, "error": "insufficient_funds", "balance_cents": bal}
+    from app.core import trust
+    bad = await trust.check_withdraw(user_id, cents)
+    if bad:
+        return bad
     try:
         await wallet_lock(user_id, cents, match_id=None, comment="withdraw_lock")
     except Exception as e:
@@ -1366,7 +1467,8 @@ async def process_custom_stake(m: types.Message, state: FSMContext):
     await start_matchmaking_with_stake(m, user, user_id_str, stake_cents, time_control_key)
 
 # ✅ ИЗМЕНЕНО: Добавлен 'time_control_key'
-async def start_matchmaking_with_stake(message: types.Message, user: types.User, user_id_str: str, stake_cents: int, time_control_key: str):
+async def start_matchmaking_with_stake(message: types.Message, user: types.User, user_id_str: str, stake_cents: int, time_control_key: str,
+                                       verified_only: bool = False):
     """
     ✅ НОВОЕ: Запускает matchmaking с учетом ставки И ВРЕМЕНИ.
     Игроки подбираются только с той же ставкой и временем.
@@ -1375,7 +1477,7 @@ async def start_matchmaking_with_stake(message: types.Message, user: types.User,
     rating_pool = get_rating_pool(user_rating)
 
     # ✅ ИЗМЕНЕНО: Создаем комбинированный pool_key: "rating_pool_time_stake"
-    pool_key = f"{rating_pool}_{time_control_key}_{stake_cents}"
+    pool_key = f"{rating_pool}_{time_control_key}_{stake_cents}" + ("_v" if verified_only else "")  # отдельная очередь подтверждённых
 
     waiting_pools = await load_waiting_pool()
     opponent_data = waiting_pools.get(pool_key)
@@ -1446,6 +1548,7 @@ async def start_matchmaking_with_stake(message: types.Message, user: types.User,
         white_token = uuid.uuid4().hex
         black_token = uuid.uuid4().hex
         white_msg_to_edit = temp_message_p2
+        white_chat_id, white_message_id = None, None  # ищущий сам — ему пишем через temp_message_p2
         black_chat_id = opponent_chat_id
         black_message_id = opponent_message_id
         black_msg_to_edit = None
@@ -1460,6 +1563,7 @@ async def start_matchmaking_with_stake(message: types.Message, user: types.User,
         white_chat_id = opponent_chat_id
         white_message_id = opponent_message_id
         black_msg_to_edit = temp_message_p2
+        black_chat_id, black_message_id = None, None
 
     mid = uuid.uuid4().hex[:8]
 
@@ -1522,75 +1626,28 @@ async def start_matchmaking_with_stake(message: types.Message, user: types.User,
         [InlineKeyboardButton(text="❌ Отклонить", callback_data=f"match_decline_{mid}")]
     ])
 
-    try:
-        if white_msg_to_edit:
-            await bot.edit_message_text(
-                f"⚔️ <b>СОПЕРНИК НАЙДЕН!</b>\n\n"
-                f"━━━━━━━━━━━━━━━━━━\n"
-                f"👤 <b>Противник:</b> {black_user_name}\n"
-                f"🎨 <b>Вы играете:</b> Белыми ⚪️\n"
-                f"{stake_info}\n"
-                f"🆔 <b>ID партии:</b> <code>{mid}</code>\n"
-                f"━━━━━━━━━━━━━━━━━━\n\n"
-                f"⏰ У вас 5 минут, чтобы принять решение:",
-                chat_id=white_msg_to_edit.chat.id,
-                message_id=white_msg_to_edit.message_id,
-                reply_markup=kb_confirm
-            )
-        else:
-            await bot.send_message(
-                white_chat_id,
-                f"⚔️ <b>СОПЕРНИК НАЙДЕН!</b>\n\n"
-                f"━━━━━━━━━━━━━━━━━━\n"
-                f"👤 <b>Противник:</b> {black_user_name}\n"
-                f"🎨 <b>Вы играете:</b> Белыми ⚪️\n"
-                f"{stake_info}\n"
-                f"🆔 <b>ID партии:</b> <code>{mid}</code>\n"
-                f"━━━━━━━━━━━━━━━━━━\n\n"
-                f"⏰ У вас 5 минут, чтобы принять решение:",
-                reply_markup=kb_confirm
-            )
-            try:
-                await bot.delete_message(chat_id=white_chat_id, message_id=white_message_id)
-            except:
-                pass
-    except Exception as e:
-        print(f"[Match Confirm] Ошибка отправки белым: {e}")
-
-    try:
-        if black_msg_to_edit:
-            await bot.edit_message_text(
-                f"⚔️ <b>СОПЕРНИК НАЙДЕН!</b>\n\n"
-                f"━━━━━━━━━━━━━━━━━━\n"
-                f"👤 <b>Противник:</b> {white_user_name}\n"
-                f"🎨 <b>Вы играете:</b> Чёрными ⚫️\n"
-                f"{stake_info}\n"
-                f"🆔 <b>ID партии:</b> <code>{mid}</code>\n"
-                f"━━━━━━━━━━━━━━━━━━\n\n"
-                f"⏰ У вас 5 минут, чтобы принять решение:",
-                chat_id=black_msg_to_edit.chat.id,
-                message_id=black_msg_to_edit.message_id,
-                reply_markup=kb_confirm
-            )
-        else:
-            await bot.send_message(
-                black_chat_id,
-                f"⚔️ <b>СОПЕРНИК НАЙДЕН!</b>\n\n"
-                f"━━━━━━━━━━━━━━━━━━\n"
-                f"👤 <b>Противник:</b> {white_user_name}\n"
-                f"🎨 <b>Вы играете:</b> Чёрными ⚫️\n"
-                f"{stake_info}\n"
-                f"🆔 <b>ID партии:</b> <code>{mid}</code>\n"
-                f"━━━━━━━━━━━━━━━━━━\n\n"
-                f"⏰ У вас 5 минут, чтобы принять решение:",
-                reply_markup=kb_confirm
-            )
-            try:
-                await bot.delete_message(chat_id=black_chat_id, message_id=black_message_id)
-            except:
-                pass
-    except Exception as e:
-        print(f"[Match Confirm] Ошибка отправки черным: {e}")
+    from app.core import presence
+    from app.core.keyboard_policy import play_keyboard
+    for pid, msg_to_edit, chat_id, old_mid, opp_name, color in (
+            (white_user_id, white_msg_to_edit, white_chat_id, white_message_id, black_user_name, "белыми"),
+            (black_user_id, black_msg_to_edit, black_chat_id, black_message_id, white_user_name, "чёрными")):
+        if await presence.in_app(pid):
+            continue  # игрок видит «соперник найден» в приложении
+        text = (f"⚔️ <b>Соперник найден:</b> {opp_name}\nВы играете {color}. {stake_info}\n\n"
+                f"Подтвердите партию в приложении — у вас 5 минут.")
+        try:
+            if msg_to_edit is not None and getattr(msg_to_edit, "message_id", None):
+                await bot.edit_message_text(text, chat_id=msg_to_edit.chat.id, message_id=msg_to_edit.message_id,
+                                            reply_markup=play_keyboard("⚔️ Открыть партию"))
+            else:
+                await bot.send_message(chat_id or pid, text, reply_markup=play_keyboard("⚔️ Открыть партию"))
+                if old_mid:
+                    try:
+                        await bot.delete_message(chat_id=chat_id, message_id=old_mid)
+                    except Exception:
+                        pass
+        except Exception as e:
+            print(f"[Match Confirm] Не удалось уведомить {pid}: {e}")
     # --- (Конец) Код, если соперник найден ---
 
 
@@ -2109,23 +2166,15 @@ async def confirm_match(match_id: str, user_id: str) -> dict:
         ACTIVE_MATCHES_IN_MEMORY[match_id] = match
         print(f"[Match Confirm] Match объект создан для {match_id}")
 
+    from app.core import presence
     for pid, link, label in ((white_id, white_link, "Белыми ⚪️"), (black_id, black_link, "Чёрными ⚫️")):
+        if await presence.in_app(pid):
+            continue  # приложение само откроет партию
         try:
             kb = InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text=f"♟️ Играть {label.split()[0]}", url=link)]
             ])
-            await bot.send_message(
-                int(pid),
-                f"✅ <b>ОБА ИГРОКА СОГЛАСНЫ!</b>\n\n"
-                f"━━━━━━━━━━━━━━━━━━\n"
-                f"🎮 Игра началась!\n"
-                f"🎨 Вы играете: <b>{label}</b>\n"
-                f"{stake_text}\n"
-                f"🆔 ID игры: <code>{match_id}</code>\n"
-                f"━━━━━━━━━━━━━━━━━━\n\n"
-                f"👇 Нажмите кнопку ниже для входа:",
-                reply_markup=kb
-            )
+            await bot.send_message(int(pid), f"✅ <b>Партия началась!</b> Вы играете {label.split()[0].lower()}. {stake_text}", reply_markup=kb)
         except Exception as e:
             print(f"[Match Confirm] Ошибка отправки {pid}: {e}")
 
@@ -2182,12 +2231,9 @@ async def decline_match(match_id: str, user_id: str, decliner_name: str) -> dict
     await delete_game_state(match_id)
 
     try:
-        await bot.send_message(
-            int(opponent_id),
-            f"❌ <b>Матч отменен</b>\n\n"
-            f"{decliner_name} отклонил участие в игре.\n"
-            f"Ставки возвращены."
-        )
+        from app.core import presence
+        if not await presence.in_app(opponent_id):
+            await bot.send_message(int(opponent_id), f"❌ {decliner_name} отказался от партии. Ставки возвращены — можно искать снова.")
     except Exception as e:
         print(f"[Match Decline] Ошибка уведомления оппонента: {e}")
     print(f"[Match Decline] Матч {match_id} отменен игроком {user_id}")

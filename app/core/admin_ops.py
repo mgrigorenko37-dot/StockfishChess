@@ -4,6 +4,7 @@
 Каждая функция возвращает словарь: {"ok": True, ...} или {"ok": False, "error": код}.
 Проверка, что вызывающий — админ, делается снаружи (бот: _is_admin, Mini App: admin_user).
 """
+import json
 import uuid
 from typing import Optional
 
@@ -29,6 +30,14 @@ def _player(r) -> dict:
         "temp_bans": int(r["temp_ban_count"] or 0), "temp_banned_until": _iso(r["temp_banned_until"]),
         "balance_cents": int(r["balance_cents"] or 0), "locked_cents": int(r["locked_cents"] or 0),
     }
+
+
+async def _with_badges(items):
+    from app.core import trust
+    b = await trust.badges([i["id"] for i in items])
+    for i in items:
+        i["badge"] = b.get(i["id"])
+    return items
 
 
 def _norm(tg_id) -> Optional[str]:
@@ -78,7 +87,7 @@ async def find_players(q: str = "", limit: int = 20) -> dict:
             rows = await conn.fetch(f"SELECT {_PLAYER_COLS} FROM users ORDER BY elo DESC LIMIT $1", limit)
     finally:
         await db_release(conn)
-    return {"ok": True, "items": [_player(r) for r in rows]}
+    return {"ok": True, "items": await _with_badges([_player(r) for r in rows])}
 
 
 async def banned_players(q: str = "", limit: int = 50) -> dict:
@@ -92,7 +101,7 @@ async def banned_players(q: str = "", limit: int = 50) -> dict:
             q, f"%{q}%", limit)
     finally:
         await db_release(conn)
-    return {"ok": True, "items": [_player(r) for r in rows]}
+    return {"ok": True, "items": await _with_badges([_player(r) for r in rows])}
 
 
 async def suspicious_players(limit: int = 20) -> dict:
@@ -104,7 +113,7 @@ async def suspicious_players(limit: int = 20) -> dict:
                 ORDER BY suspicion_score DESC LIMIT $1""", limit)
     finally:
         await db_release(conn)
-    return {"ok": True, "items": [_player(r) for r in rows]}
+    return {"ok": True, "items": await _with_badges([_player(r) for r in rows])}
 
 
 # ---------------------------------------------------------------- досье
@@ -179,7 +188,7 @@ async def player_dossier(tg_id) -> dict:
     wins = int(stats["wins"] or 0)
     draws = int(stats["draws"] or 0)
     return {
-        "ok": True, "player": _player(r),
+        "ok": True, "player": (await _with_badges([_player(r)]))[0],
         "stats": {"games": n, "wins": wins, "draws": draws, "losses": n - wins - draws,
                   "avg_cpl": round(float(cpl["avg_cpl"]), 1) if cpl["avg_cpl"] is not None else None,
                   "analyzed": int(cpl["n"] or 0)},
@@ -191,11 +200,22 @@ async def player_dossier(tg_id) -> dict:
             "cpl": round(float(g["cpl"]), 1) if g["cpl"] is not None else None,
         } for g in games],
         "reports": {k: int(rep[k] or 0) for k in ("against", "open", "confirmed")},
+        "trust": await _trust(uid),
         "anticheat": [_event(e) for e in events],
         "ml": ml,
         "tx": [{"id": t["id"], "kind": t["kind"], "amount_cents": int(t["amount_cents"]), "status": t["status"],
                 "comment": t["comment"], "at": _iso(t["created_at"])} for t in txs],
     }
+
+
+async def _trust(uid):
+    try:
+        from app.core import trust
+        st = await trust.status(uid)
+        return {k: st.get(k) for k in ("tier", "tier_name", "badge", "phone_verified", "withdrawable_cents", "wager_left_cents", "checklist")}
+    except Exception as e:
+        print(f"[Admin] trust {uid}: {e}")
+        return None
 
 
 def _event(e) -> dict:
@@ -307,16 +327,19 @@ async def pending_wallet(limit: int = 50) -> dict:
     conn = await db_connect()
     try:
         rows = await conn.fetch(
-            """SELECT t.id, t.tg_id, t.kind, t.amount_cents, t.created_at, u.username, u.balance_cents
+            """SELECT t.id, t.tg_id, t.kind, t.amount_cents, t.created_at, t.status, t.provider, t.meta, u.username, u.balance_cents
                FROM wallet_tx t LEFT JOIN users u ON u.tg_id = t.tg_id
-               WHERE t.status = 'pending' AND t.kind IN ('deposit','withdraw')
+               WHERE t.kind IN ('deposit','withdraw') AND (
+                     (t.status = 'pending' AND COALESCE(t.provider, '') = '')                 -- ручные заявки
+                  OR (t.kind = 'withdraw' AND t.provider IS NOT NULL AND t.status IN ('pending', 'processing')))  -- выводы на проверке
                ORDER BY t.created_at ASC LIMIT $1""", limit)
     finally:
         await db_release(conn)
     return {"ok": True, "items": [{
         "id": r["id"], "user_id": r["tg_id"], "name": r["username"] or f"ID {r['tg_id']}", "kind": r["kind"],
         "amount_cents": int(r["amount_cents"]), "at": _iso(r["created_at"]),
-        "balance_cents": int(r["balance_cents"] or 0),
+        "balance_cents": int(r["balance_cents"] or 0), "provider": r["provider"], "status": r["status"],
+        "error": (json.loads(r["meta"]) if isinstance(r["meta"], str) else (r["meta"] or {})).get("error"),
     } for r in rows]}
 
 
@@ -325,7 +348,27 @@ async def resolve_wallet_tx(txid: str, approve: bool) -> dict:
     Пополнение: одобрить — зачислить на баланс; отклонить — просто закрыть заявку.
     Вывод (сумма заморожена при заявке): одобрить — выплачено, заморозка снимается;
     отклонить — сумма возвращается из замороженных на баланс.
+    Вывод через Crypto Pay: одобрить — перевести в @CryptoBot (повтор безопасен), отклонить — вернуть на баланс.
     """
+    from app.core import cryptopay
+    conn = await db_connect()
+    try:
+        prov = await conn.fetchrow("SELECT provider, kind, tg_id, amount_cents, status FROM wallet_tx WHERE id = $1", txid)
+    finally:
+        await db_release(conn)
+    if prov and prov["provider"] == cryptopay.PROVIDER and prov["kind"] == "withdraw":
+        if prov["status"] not in ("pending", "processing"):
+            return {"ok": False, "error": "not_pending", "current": prov["status"]}
+        if approve:
+            if not cryptopay.enabled():
+                return {"ok": False, "error": "payment_unavailable"}
+            st = await cryptopay.payout(txid, retry=True)
+            if st != "completed":
+                return {"ok": False, "error": "payout_failed", "status": st}
+        elif not await cryptopay.reject_withdraw(txid):
+            return {"ok": False, "error": "not_pending"}
+        return {"ok": True, "kind": "withdraw", "user_id": prov["tg_id"], "cents": int(prov["amount_cents"]),
+                "status": "completed" if approve else "rejected"}
     conn = await db_connect()
     try:
         async with conn.transaction():
@@ -341,6 +384,8 @@ async def resolve_wallet_tx(txid: str, approve: bool) -> dict:
                 return {"ok": False, "error": "user_not_found"}
             if kind == "deposit" and approve:
                 await conn.execute("UPDATE users SET balance_cents = balance_cents + $1 WHERE tg_id = $2", cents, uid)
+                from app.core import trust
+                await trust.add_deposit(conn, uid, cents)
             elif kind == "withdraw":
                 locked = int(u["locked_cents"])
                 if locked < cents:
