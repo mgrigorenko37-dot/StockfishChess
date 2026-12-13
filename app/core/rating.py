@@ -134,6 +134,7 @@ async def apply_game(match_id: str, white: str, black: str, result: str, plies: 
                 await conn.execute(
                     """UPDATE users SET elo = GREATEST($2, elo + $3),
                          placement_left = GREATEST(0, COALESCE(placement_left, 0) - 1),
+                         calibrated_once = calibrated_once OR COALESCE(placement_left, 0) <= 1,
                          season_games = COALESCE(season_games, 0) + 1, season_wins = COALESCE(season_wins, 0) + $4,
                          season_peak = GREATEST(COALESCE(season_peak, 0), elo + $3)
                        WHERE tg_id = $1""", uid, MIN_ELO, d, win)
@@ -162,9 +163,12 @@ def stake_elo_limit(wait_sec: float) -> int:
 
 
 async def calibration_left(uid: str) -> int:
+    """Сколько калибровочных партий осталось до игры на деньги. Только для новичков: кто хоть раз прошёл
+    калибровку, после сброса сезона перекалибровывается, но на деньги играть может."""
     conn = await db_connect()
     try:
-        return int(await conn.fetchval("SELECT COALESCE(placement_left, 0) FROM users WHERE tg_id = $1", str(uid)) or 0)
+        return int(await conn.fetchval(
+            "SELECT CASE WHEN calibrated_once THEN 0 ELSE COALESCE(placement_left, 0) END FROM users WHERE tg_id = $1", str(uid)) or 0)
     finally:
         await db_release(conn)
 
@@ -176,7 +180,8 @@ async def stake_block(a: str, b: str) -> Optional[str]:
     conn = await db_connect()
     try:
         rows = {r["tg_id"]: r for r in await conn.fetch(
-            "SELECT tg_id, elo, COALESCE(placement_left, 0) AS pl FROM users WHERE tg_id = ANY($1::text[])", [str(a), str(b)])}
+            "SELECT tg_id, elo, CASE WHEN calibrated_once THEN 0 ELSE COALESCE(placement_left, 0) END AS pl "
+            "FROM users WHERE tg_id = ANY($1::text[])", [str(a), str(b)])}
     finally:
         await db_release(conn)
     if str(a) not in rows or str(b) not in rows:
@@ -210,7 +215,7 @@ async def profile(conn, uid: str, elo: int) -> dict:
     season = await current_season(conn)
     srow = await conn.fetchrow(
         """SELECT COALESCE(placement_left, 0) AS pl, COALESCE(season_games, 0) AS g, COALESCE(season_wins, 0) AS w,
-                  COALESCE(season_peak, elo) AS peak FROM users WHERE tg_id = $1""", uid)
+                  COALESCE(season_peak, elo) AS peak, calibrated_once AS once FROM users WHERE tg_id = $1""", uid)
     awards = await conn.fetch("SELECT code, title, season_number FROM user_awards WHERE tg_id = $1 ORDER BY created_at DESC", uid)
     history = await conn.fetch(
         """SELECT s.number, r.place, r.elo_end, r.level_end, r.peak_elo, r.games, r.wins FROM season_results r
@@ -219,6 +224,8 @@ async def profile(conn, uid: str, elo: int) -> dict:
     return {
         "level": level_info(elo),
         "calibration": {"played": PLACEMENT_GAMES - left, "of": PLACEMENT_GAMES} if left > 0 else None,
+        # на деньги закрыто только новичкам (калибровка ещё ни разу не пройдена)
+        "money_calibration": {"played": PLACEMENT_GAMES - left, "of": PLACEMENT_GAMES} if left > 0 and srow and not srow["once"] else None,
         "season": {**season, "games": int(srow["g"]) if srow else 0, "wins": int(srow["w"]) if srow else 0,
                    "peak": int(srow["peak"] or elo) if srow else elo},
         "awards": [{"code": a["code"], "title": a["title"], "season": a["season_number"]} for a in awards],
@@ -236,9 +243,11 @@ async def current_season(conn=None) -> dict:
         if not s:
             now = datetime.now(timezone.utc)
             num = int(await conn.fetchval("SELECT COALESCE(MAX(number), 0) FROM seasons")) + 1
-            s = await conn.fetchrow(
-                "INSERT INTO seasons (number, starts_at, ends_at, status) VALUES ($1, $2, $3, 'active') RETURNING *",
+            # два запроса одновременно не должны создать два сезона (номер уникален)
+            await conn.execute(
+                "INSERT INTO seasons (number, starts_at, ends_at, status) VALUES ($1, $2, $3, 'active') ON CONFLICT (number) DO NOTHING",
                 num, now, _add_months(now, SEASON_MONTHS))
+            s = await conn.fetchrow("SELECT * FROM seasons WHERE status = 'active' ORDER BY number DESC LIMIT 1")
     finally:
         if own:
             await db_release(conn)
@@ -270,28 +279,38 @@ async def close_season_if_due() -> Optional[dict]:
             players = await conn.fetch(
                 """SELECT tg_id, elo, COALESCE(season_games, 0) AS g, COALESCE(season_wins, 0) AS w, COALESCE(season_peak, elo) AS peak
                    FROM users WHERE COALESCE(is_banned, 0) = 0 AND COALESCE(season_games, 0) >= $1 AND COALESCE(placement_left, 0) = 0
-                   ORDER BY elo DESC""", SEASON_MIN_GAMES)
-            for place, p in enumerate(players, 1):
-                await conn.execute(
-                    """INSERT INTO season_results (season_id, tg_id, place, elo_end, level_end, peak_elo, games, wins)
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING""",
-                    s["id"], p["tg_id"], place, p["elo"], level_of(p["elo"]), p["peak"], p["g"], p["w"])
-                award = AWARDS.get(place) or (("season_top10", "🏅 Топ-10 сезона") if place <= 10 else None)
-                if award:
-                    await conn.execute(
-                        "INSERT INTO user_awards (tg_id, code, title, season_number) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
-                        p["tg_id"], award[0], f"{award[1]} {s['number']}", s["number"])
-            # мягкий сброс всем, кто играл в рейтинг: форма — последние 50 партий
-            everyone = await conn.fetch("SELECT tg_id, elo, COALESCE(season_games, 0) AS g FROM users WHERE elo IS NOT NULL")
+                   ORDER BY elo DESC, COALESCE(season_wins, 0) DESC, COALESCE(season_peak, elo) DESC, tg_id""", SEASON_MIN_GAMES)
+            # Всё — пакетными запросами: при тысячах игроков закрытие занимает секунды,
+            # а не минуты (пока идёт транзакция, рейтинг игроков заблокирован и партии ждут)
+            await conn.executemany(
+                """INSERT INTO season_results (season_id, tg_id, place, elo_end, level_end, peak_elo, games, wins)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING""",
+                [(s["id"], p["tg_id"], place, p["elo"], level_of(p["elo"]), p["peak"], p["g"], p["w"]) for place, p in enumerate(players, 1)])
+            awards = []
+            for place, p in enumerate(players[:10], 1):
+                award = AWARDS.get(place) or ("season_top10", "🏅 Топ-10 сезона")
+                awards.append((p["tg_id"], award[0], f"{award[1]} {s['number']}", s["number"]))
+            await conn.executemany(
+                "INSERT INTO user_awards (tg_id, code, title, season_number) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING", awards)
+            # мягкий сброс всем: форма — доля побед в последних 50 партиях с людьми (одним запросом на всех)
+            everyone = await conn.fetch(
+                """WITH g AS (
+                       SELECT white_tg_id AS uid, result = 'white' AS won, COALESCE(ts_end, ts_start) AS t FROM games
+                        WHERE result IN ('white','black','draw') AND COALESCE(is_bot_game, FALSE) = FALSE AND white_tg_id IS NOT NULL
+                       UNION ALL
+                       SELECT black_tg_id, result = 'black', COALESCE(ts_end, ts_start) FROM games
+                        WHERE result IN ('white','black','draw') AND COALESCE(is_bot_game, FALSE) = FALSE AND black_tg_id IS NOT NULL),
+                     last AS (SELECT uid, won, ROW_NUMBER() OVER (PARTITION BY uid ORDER BY t DESC) AS rn FROM g),
+                     form AS (SELECT uid, COUNT(*) AS n, COUNT(*) FILTER (WHERE won) AS w FROM last WHERE rn <= 50 GROUP BY uid)
+                   SELECT u.tg_id, u.elo, COALESCE(u.season_games, 0) AS g, f.n, f.w
+                   FROM users u LEFT JOIN form f ON f.uid = u.tg_id WHERE u.elo IS NOT NULL""")
+            ids, elos = [], []
             for u in everyone:
-                wr = await conn.fetchrow(
-                    """SELECT COUNT(*) AS n, COUNT(*) FILTER (WHERE (result = 'white' AND white_tg_id = $1) OR (result = 'black' AND black_tg_id = $1)) AS w
-                       FROM (SELECT * FROM games WHERE (white_tg_id = $1 OR black_tg_id = $1) AND result IN ('white','black','draw')
-                             AND COALESCE(is_bot_game, FALSE) = FALSE ORDER BY COALESCE(ts_end, ts_start) DESC LIMIT 50) x""", u["tg_id"])
-                winrate = (int(wr["w"]) / int(wr["n"])) if wr and int(wr["n"]) >= 10 else None
-                await conn.execute(
-                    """UPDATE users SET elo = $2, placement_left = $3, season_games = 0, season_wins = 0, season_peak = $2
-                       WHERE tg_id = $1""", u["tg_id"], soft_reset(int(u["elo"]), int(u["g"]), winrate), PLACEMENT_GAMES)
+                winrate = (int(u["w"]) / int(u["n"])) if u["n"] and int(u["n"]) >= 10 else None
+                ids.append(u["tg_id"]); elos.append(soft_reset(int(u["elo"]), int(u["g"]), winrate))
+            await conn.execute(
+                """UPDATE users SET elo = x.elo, placement_left = $3, season_games = 0, season_wins = 0, season_peak = x.elo
+                   FROM unnest($1::text[], $2::int[]) AS x(tg_id, elo) WHERE users.tg_id = x.tg_id""", ids, elos, PLACEMENT_GAMES)
             await conn.execute("UPDATE seasons SET status = 'finished' WHERE id = $1", s["id"])
             now = datetime.now(timezone.utc)
             await conn.execute("INSERT INTO seasons (number, starts_at, ends_at, status) VALUES ($1, $2, $3, 'active')",
@@ -305,7 +324,8 @@ async def close_season_if_due() -> Optional[dict]:
             await delete_cached_rating(u["tg_id"])
     except Exception as e:
         print(f"[Season] Кэш рейтинга: {e}")
-    await _announce_season(s["number"], notify)
+    import asyncio
+    asyncio.create_task(_announce_season(s["number"], notify))   # тысячи сообщений — не задерживаем закрытие
     return {"closed": s["number"], "ranked": len(notify)}
 
 
