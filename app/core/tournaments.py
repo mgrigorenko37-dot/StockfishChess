@@ -102,7 +102,9 @@ async def _tx(conn, uid, kind, cents, comment, tid):
 # ---------------------------------------------------------------- лиги
 # Турнир проходит в одной лиге: записаться можно, только если текущий уровень в её пределах.
 LEAGUES = {"novice": ("Новички", 1, 4), "amateur": ("Любители", 5, 7), "pro": ("Профи", 8, 10)}
-TOUR_MIN_GAMES = 20   # для платного турнира — история хотя бы из 20 партий с людьми
+TOUR_MIN_GAMES = 20
+MAX_START_DAYS = 90   # турнир можно назначить не раньше чем через 5 минут и не позже чем через 90 дней
+MSK = timezone(timedelta(hours=3))   # для платного турнира — история хотя бы из 20 партий с людьми
 
 
 def league_info(code: Optional[str]) -> Optional[dict]:
@@ -115,7 +117,8 @@ def league_info(code: Optional[str]) -> Optional[dict]:
 # ---------------------------------------------------------------- админ
 
 async def create(admin_id: str, title: str, tc: str, entry_cents: int, max_players: int,
-                 start_in_min: int, announce: bool = False, verified_only: bool = False, league: Optional[str] = None) -> dict:
+                 start_in_min: int, announce: bool = False, verified_only: bool = False, league: Optional[str] = None,
+                 start_at_iso: Optional[str] = None) -> dict:
     title = (title or "").strip()[:60]
     if not title:
         return {"ok": False, "error": "need_title"}
@@ -125,12 +128,21 @@ async def create(admin_id: str, title: str, tc: str, entry_cents: int, max_playe
         return {"ok": False, "error": "bad_entry"}
     if int(max_players) not in SIZES:
         return {"ok": False, "error": "bad_size"}
-    if not (5 <= int(start_in_min) <= 7 * 24 * 60):
+    if start_at_iso:   # точная дата и время (из приложения приходит в UTC)
+        try:
+            start_at = datetime.fromisoformat(str(start_at_iso).replace("Z", "+00:00"))
+            if start_at.tzinfo is None:
+                start_at = start_at.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return {"ok": False, "error": "bad_start"}
+        start_in_min = int((start_at - datetime.now(timezone.utc)).total_seconds() // 60)
+    if not (5 <= int(start_in_min) <= MAX_START_DAYS * 24 * 60):
         return {"ok": False, "error": "bad_start"}
     if league not in LEAGUES:
         return {"ok": False, "error": "bad_league"}
     base, inc, _ = TOUR_TC[tc]
-    start_at = datetime.now(timezone.utc) + timedelta(minutes=int(start_in_min))
+    if not start_at_iso:
+        start_at = datetime.now(timezone.utc) + timedelta(minutes=int(start_in_min))
     conn = await db_connect()
     try:
         tid = await conn.fetchval(
@@ -164,6 +176,9 @@ async def cancel(tid: int, reason: str = "Турнир отменён админ
                     else:                                # взнос уже списан
                         await conn.execute("UPDATE users SET balance_cents = balance_cents + $1 WHERE tg_id = $2", fee, p["tg_id"])
                     await _tx(conn, p["tg_id"], "tournament_refund", fee, f"Возврат взноса: {t['title']}", tid)
+                if t["status"] != "registration":   # комиссия уже учтена при старте — возвращаем её вместе со взносами
+                    from app.core import escrow
+                    await escrow.ledger(conn, "tournament_fee_refund", -int(t["fee_cents"] or 0), f"tour{tid}")
                 await conn.execute("UPDATE tournaments SET status = 'cancelled', finished_at = NOW() WHERE id = $1", tid)
                 await conn.execute("UPDATE tournament_matches SET status = 'cancelled' WHERE tournament_id = $1 AND status <> 'done'", tid)
         finally:
@@ -185,6 +200,10 @@ async def register(tid: int, uid: str) -> dict:
                     return {"ok": False, "error": "not_found"}
                 if t["status"] != "registration":
                     return {"ok": False, "error": "registration_closed"}
+                if int(t["entry_cents"] or 0) > 0:
+                    from app.core import fairplay
+                    if not await fairplay.acked(uid, conn):
+                        return {"ok": False, "error": fairplay.ACK_ERROR}
                 if t["verified_only"]:
                     from app.core import trust
                     if (await trust.status(uid, conn))["badge"] not in ("verified", "admin"):
@@ -355,6 +374,8 @@ async def start(tid: int) -> dict:
                 await conn.execute(
                     "UPDATE tournaments SET status = 'running', round = 1, prize_pool_cents = $1, fee_cents = $2, started_at = NOW() WHERE id = $3",
                     pool, commission, tid)
+                from app.core import escrow
+                await escrow.ledger(conn, "tournament_fee", commission, f"tour{tid}")
                 for slot, (a, b) in enumerate(first_round(len(players))):
                     pa, pb = by_seed.get(a) if a else None, by_seed.get(b) if b else None
                     bye = not (pa and pb)
@@ -535,11 +556,12 @@ async def _finish(tid: int, final):
                     "SELECT tg_id FROM tournament_players WHERE tournament_id = $1 AND status = 'eliminated' AND out_round = $2",
                     tid, total - 1)] if total >= 2 else []
                 places = [(winner, 1), (runner, 2)] + ([(s, 3) for s in semis] if 3 in prizes else [])
+                from app.core import escrow
                 for uid, place in places:
                     cents = prizes.get(place, 0)
-                    if cents > 0:
-                        await conn.execute("UPDATE users SET balance_cents = balance_cents + $1 WHERE tg_id = $2", cents, uid)
-                        await _tx(conn, uid, "tournament_prize", cents, f"Приз за {place}-е место: {t['title']}", tid)
+                    if cents > 0:   # приз — сначала на проверке античитом (app/core/escrow.py), как выигрыш партии
+                        await escrow.hold_in(conn, f"tour{tid}:{uid}", uid, None, 0, cents, kind="tournament", tournament_id=tid,
+                                             comment=f"Приз за {place}-е место: {t['title']} — на проверке")
                     await conn.execute(
                         "UPDATE tournament_players SET place = $1, prize_cents = $2, status = CASE WHEN $1 = 1 THEN 'winner' ELSE status END "
                         "WHERE tournament_id = $3 AND tg_id = $4", place, cents, tid, uid)
@@ -552,7 +574,8 @@ async def _finish(tid: int, final):
     prize_of = dict(places)
     for uid in everyone:
         place = prize_of.get(uid)
-        extra = f"\nВаше место: {place}, приз {prizes.get(place, 0) / 100:.2f}$ зачислен на баланс." if place and prizes.get(place) else ""
+        extra = (f"\nВаше место: {place}, приз {prizes.get(place, 0) / 100:.2f}$ — после проверки партий придёт на баланс."
+                 if place and prizes.get(place) else "")
         await _notify(uid, f"🏆 Турнир «{t['title']}» завершён. Победитель: {wname or winner}!{extra}")
 
 
@@ -654,7 +677,7 @@ async def _announce(tid: int):
     lg = league_info(t.get("league"))
     text = (f"🏆 Новый турнир «{t['title']}»" + (f" · лига {lg['name']} ({lg['from']}–{lg['to']} уровень)" if lg else "") +
             f"\n{TOUR_TC[t['tc']][2]} · олимпийская система · до {t['max_players']} игроков\n"
-            f"Взнос {int(t['entry_cents']) / 100:.2f}$, призы из фонда взносов. Старт {t['start_at']:%d.%m %H:%M} UTC.")
+            f"Взнос {int(t['entry_cents']) / 100:.2f}$, призы из фонда взносов. Старт {t['start_at'].astimezone(MSK):%d.%m в %H:%M} по Москве.")
     for uid in users:
         await _notify(uid, text, kb)
         await asyncio.sleep(0.05)
