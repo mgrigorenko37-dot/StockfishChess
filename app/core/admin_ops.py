@@ -16,7 +16,7 @@ ELO_MIN, ELO_MAX = 100, 3500
 MAX_ADJUST_CENTS = 1_000_000  # $10 000 за одну операцию
 
 _PLAYER_COLS = ("tg_id, username, elo, is_banned, suspicion_score, temp_ban_count, "
-                "temp_banned_until, balance_cents, locked_cents")
+                "temp_banned_until, balance_cents, locked_cents, ban_reason")
 
 
 def _iso(ts) -> Optional[str]:
@@ -27,6 +27,7 @@ def _player(r) -> dict:
     return {
         "id": r["tg_id"], "name": r["username"] or f"ID {r['tg_id']}", "elo": int(r["elo"] or 0),
         "banned": int(r["is_banned"] or 0) == 1, "suspicion": int(r["suspicion_score"] or 0),
+        "ban_reason": r["ban_reason"] if "ban_reason" in r.keys() else None,
         "temp_bans": int(r["temp_ban_count"] or 0), "temp_banned_until": _iso(r["temp_banned_until"]),
         "balance_cents": int(r["balance_cents"] or 0), "locked_cents": int(r["locked_cents"] or 0),
     }
@@ -175,6 +176,12 @@ async def player_dossier(tg_id) -> dict:
     except Exception as e:
         print(f"[Admin] ML-оценка {uid} не удалась: {e}")
         ml = {"available": False, "reason": "ошибка оценки"}
+    try:
+        from app.core import verdict
+        card = await verdict.player_verdict(uid, ml)
+    except Exception as e:
+        print(f"[Admin] Карточка проверки {uid} не собрана: {e}")
+        card = None
 
     def outcome(g):
         if g["result"] in (None, "", "aborted"):
@@ -203,6 +210,7 @@ async def player_dossier(tg_id) -> dict:
         "trust": await _trust(uid),
         "anticheat": [_event(e) for e in events],
         "ml": ml,
+        "verdict": card,
         "tx": [{"id": t["id"], "kind": t["kind"], "amount_cents": int(t["amount_cents"]), "status": t["status"],
                 "comment": t["comment"], "at": _iso(t["created_at"])} for t in txs],
     }
@@ -274,8 +282,8 @@ async def set_ban(tg_id, banned: bool) -> dict:
             res = await conn.execute("UPDATE users SET is_banned = 1 WHERE tg_id = $1", uid)
         else:
             res = await conn.execute(
-                "UPDATE users SET is_banned = 0, suspicion_score = 0, temp_ban_count = 0, temp_banned_until = NULL "
-                "WHERE tg_id = $1", uid)
+                "UPDATE users SET is_banned = 0, suspicion_score = 0, temp_ban_count = 0, temp_banned_until = NULL, "
+                "ban_reason = NULL, banned_at = NULL WHERE tg_id = $1", uid)
     finally:
         await db_release(conn)
     if not res.endswith(" 1"):
@@ -363,10 +371,17 @@ async def resolve_wallet_tx(txid: str, approve: bool) -> dict:
             if not cryptopay.enabled():
                 return {"ok": False, "error": "payment_unavailable"}
             st = await cryptopay.payout(txid, retry=True)
+            if st == "in_progress":
+                return {"ok": False, "error": "in_progress"}
             if st != "completed":
                 return {"ok": False, "error": "payout_failed", "status": st}
-        elif not await cryptopay.reject_withdraw(txid):
-            return {"ok": False, "error": "not_pending"}
+        else:
+            try:
+                if not await cryptopay.reject_withdraw(txid):
+                    return {"ok": False, "error": "not_pending"}
+            except cryptopay.CryptoPayError as e:
+                # перевод уже прошёл — отклонять нельзя; или Crypto Pay не ответил — проверить нельзя
+                return {"ok": False, "error": {"ALREADY_PAID": "already_paid", "IN_PROGRESS": "in_progress"}.get(e.name, "cannot_verify")}
         return {"ok": True, "kind": "withdraw", "user_id": prov["tg_id"], "cents": int(prov["amount_cents"]),
                 "status": "completed" if approve else "rejected"}
     conn = await db_connect()

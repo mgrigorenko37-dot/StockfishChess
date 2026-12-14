@@ -65,7 +65,7 @@
     wrong_league: 'Турнир другой лиги — ваш уровень не подходит', calibration_required: 'На деньги — после 10 калибровочных партий без ставки', bad_level: 'Выберите уровень бота от 1 до 8', stake_limit: 'Ставка больше лимита вашего уровня', need_badge: 'Только для игроков с галочкой ✔',
     wager_required: 'Сначала отыграйте пополнение', withdraw_tx_limit: 'Больше лимита за один вывод', deposit_day_limit: 'Дневной лимит пополнений исчерпан',
     self_limit: 'Сработал ваш личный лимит пополнений', phone_taken: 'Номер уже привязан к другому аккаунту', payment_unavailable: 'Оплата сейчас недоступна, попробуйте позже', too_many_invoices: 'Слишком много неоплаченных счетов — подождите час',
-    max_deposit: 'Не больше $1000 за раз', daily_limit: 'Достигнут дневной лимит вывода', payout_failed: 'Перевод не прошёл — смотрите причину в заявке', registration_closed: 'Регистрация закрыта', already_registered: 'Вы уже в турнире', tournament_full: 'Мест нет',
+    in_progress: 'Перевод по заявке уже уходит — подождите пару минут', max_deposit: 'Не больше $1000 за раз', daily_limit: 'Достигнут дневной лимит вывода', payout_failed: 'Перевод не прошёл — смотрите причину в заявке', already_paid: 'Перевод уже прошёл — заявка отмечена выплаченной', cannot_verify: 'Crypto Pay не ответил: нельзя проверить, ушёл ли перевод. Повторите позже', registration_closed: 'Регистрация закрыта', already_registered: 'Вы уже в турнире', tournament_full: 'Мест нет',
     not_registered: 'Вы не записаны', not_enough_players: 'Мало участников — турнир отменён', need_title: 'Нужно название', bad_entry: 'Взнос от $0.50 до $1000',
     bad_size: 'Размер 8, 16 или 32', bad_start: 'Старт — от 5 минут до недели', not_registration: 'Турнир уже начался', not_active: 'Турнир уже закрыт', rate_limited: 'Слишком часто, подождите немного', already_reported: 'Вы уже жаловались на эту партию', too_many_reports: 'Не больше 5 жалоб в сутки',
     not_your_game: 'Можно жаловаться только на свои партии', bot_game: 'На партии с ботом жаловаться нельзя',
@@ -208,8 +208,23 @@
   });
 
   function askCustomStake() {
-    const bal = state.me ? state.me.balance_cents : 0;
-    sheet(`<h3>Своя ставка</h3><p>От $0.50 до ${usd(bal)}</p>
+    const me = state.me || {}, bal = me.balance_cents || 0;
+    const min = (me.limits && me.limits.min_stake_cents) || 50;
+    const cap = me.trust && me.trust.limits && me.trust.limits.stake_max != null ? me.trust.limits.stake_max : Infinity;
+    const max = Math.min(bal, cap);
+    const close = (el) => { el.querySelector('[data-close]').onclick = closeSheet; const g = el.querySelector('[data-go]'); if (g) g.addEventListener('click', closeSheet); };
+    if (me.money_calibration) {   // на деньги — после первой калибровки (перекалибровка после сброса сезона не мешает)
+      haptic('warning');
+      return sheet(`<h3>Сначала калибровка</h3><p>На деньги можно играть после 10 партий без ставки. Сыграно ${me.money_calibration.played} из ${me.money_calibration.of}.</p>
+        <div class="btns"><button class="cta" data-close>Понятно</button></div>`, close);
+    }
+    if (bal < min) {        // на балансе меньше минимальной ставки — сначала пополнить
+      haptic('warning');
+      return sheet(`<h3>Пополните баланс</h3><p>Минимальная ставка ${usd(min)}, на балансе ${usd(bal)}.</p>
+        <div class="btns"><button class="cta ghost" data-close>Отмена</button><button class="cta" data-go="wallet">Пополнить</button></div>`, close);
+    }
+    const note = cap < bal ? `<br><small>лимит вашего уровня — ${usd(cap)}</small>` : '';
+    sheet(`<h3>Своя ставка</h3><p>От ${usd(min)} до ${usd(max)}${note}</p>
       <label class="amount" id="csBox"><span>$</span><input id="csInput" inputmode="decimal" autocomplete="off" aria-label="Ставка"></label>
       <div class="hint" id="csHint"></div>
       <div class="btns"><button class="cta ghost" data-close>Отмена</button><button class="cta" id="csOk">Готово</button></div>`, (el) => {
@@ -218,8 +233,9 @@
       $('csOk').onclick = () => {
         const c = Math.round(parseFloat(inp.value.replace(',', '.')) * 100);
         let err = '';
-        if (!(c >= 50)) err = 'Минимум $0.50';
+        if (!(c >= min)) err = `Минимум ${usd(min)}`;
         else if (c > bal) err = 'Больше, чем на балансе';
+        else if (c > cap) err = `Лимит вашего уровня — ${usd(cap)}`;
         if (err) { $('csHint').textContent = err; $('csHint').className = 'hint err'; $('csBox').classList.add('err'); haptic('error'); return; }
         state.customStake[state.mode] = c; state.stake[state.mode] = STAKES.length - 1;
         closeSheet(); renderLobby();
@@ -380,7 +396,7 @@
   const TX_KIND = { deposit: ['Пополнение', '♜'], withdraw: ['Вывод', '♝'], stake_lock: ['Ставка в партии', '♟︎'],
     stake_release: ['Возврат ставки', '♝'], stake_loss: ['Проигрыш ставки', '♞'], game_win: ['Выигрыш', '♚'],
     tournament_lock: ['Взнос в турнир', '🏆'], tournament_refund: ['Возврат взноса', '🏆'], tournament_entry: ['Взнос списан (был заморожен)', '🏆'],
-    tournament_prize: ['Приз турнира', '🏆'] };
+    tournament_prize: ['Приз турнира', '🏆'], stake_refund: ['Возврат ставки: соперник нарушил правила', '↩'] };
   const TX_STATUS = { pending: 'ждёт оплаты или проверки', processing: 'выплачивается', approved: '', completed: '', rejected: 'отклонено', failed: 'ошибка', cancelled: 'отменено' };
   LOADERS.wallet = async () => {
     renderWallet();
@@ -390,10 +406,10 @@
     $('walHistory').dataset.empty = 'Операций пока нет';
     $('walHistory').innerHTML = tx.items.map((t) => {
       const k = TX_KIND[t.kind] || [t.kind, '♙'];
-      const plus = ['deposit', 'stake_release', 'game_win', 'tournament_refund', 'tournament_prize', 'admin_credit'].includes(t.kind);
+      const plus = ['deposit', 'stake_release', 'game_win', 'tournament_refund', 'tournament_prize', 'admin_credit', 'stake_refund'].includes(t.kind);
       if (t.kind === 'tournament_entry') return `<div class="li"><span class="glyph">🏆</span><span class="grow">${esc(TX_KIND.tournament_entry[0])}<small>${esc(t.at ? new Date(t.at).toLocaleString('ru-RU', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '')}</small></span><span class="val">${usd(t.amount_cents)}</span></div>`;
       const when = t.at ? new Date(t.at).toLocaleString('ru-RU', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
-      const st = TX_STATUS[t.status] !== undefined ? TX_STATUS[t.status] : t.status;
+      const st = t.kind === 'game_win' && t.status === 'pending' ? 'на проверке' : TX_STATUS[t.status] !== undefined ? TX_STATUS[t.status] : t.status;
       return `<div class="li"><span class="glyph">${k[1]}</span><span class="grow">${esc(k[0])}<small>${esc(when)}${st ? ' · ' + esc(st) : ''}</small></span>` +
         `<span class="val ${plus && t.status === 'completed' ? 'pos' : ''}">${plus ? '+' : '−'}${usd(t.amount_cents)}</span></div>`;
     }).join('');
@@ -406,7 +422,8 @@
     const me = state.me;
     $('walBalance').textContent = me ? usd(me.balance_cents) : '—';
     const tr = me && me.trust;
-    $('walLocked').textContent = (me && me.locked_cents ? `Заморожено: ${usd(me.locked_cents)} · ` : '') +
+    $('walLocked').textContent = (me && me.held_cents ? `Выигрыш на проверке: ${usd(me.held_cents)} · ` : '') +
+      (me && me.locked_cents ? `Заморожено: ${usd(me.locked_cents)} · ` : '') +
       (tr ? `Можно вывести: ${usd(tr.withdrawable_cents)}` + (tr.wager_left_cents ? ` · Осталось отыграть: ${usd(tr.wager_left_cents)}` : '') : 'В ставках сейчас ничего');
     document.querySelectorAll('#walTabs button').forEach((b) => b.setAttribute('aria-selected', b.dataset.mode === walMode));
     const presets = walMode === 'deposit' ? [5, 10, 20, 50] : [10, 25, 50, 'all'];
@@ -492,6 +509,7 @@
     $('profName').innerHTML = me ? esc(me.name) + vb(me.trust && me.trust.badge) + (me.level ? lvIcon(me.calibration ? null : me.level.level, me.calibration ? me.calibration.played : null) : '') : '';
     renderSeason(me);
     renderTrust(me);
+    renderFair(me);
     $('profSub').textContent = me ? `Лига ${me.rating_pool}` : '';
     const L = me && me.level, cal = me && me.calibration;
     $('profLv').innerHTML = L ? lvIcon(cal ? null : L.level, cal ? cal.played : null, true) : '';
@@ -522,6 +540,25 @@
       `<small>В конце сезона рейтинг мягко сбрасывается к 1000 (чем активнее и лучше играли — тем меньше), затем 10 калибровочных партий. Топ-3 и топ-10 получают значки.</small></div>` +
       (aw ? `<div class="label">НАГРАДЫ</div><div class="awards">${aw}</div>` : '') +
       (hist ? `<div class="label">ПРОШЛЫЕ СЕЗОНЫ</div><div class="list">${hist}</div>` : '');
+  }
+  // Честная игра: публичная статистика банов (без имён) и баннер, если аккаунт заблокирован за читы
+  let fairCache = null;
+  async function renderFair(me) {
+    const banned = me && me.ban_kind === 'cheat';
+    const draw = (f) => {
+      const w = f && f.week, a = f && f.all;
+      $('profFair').innerHTML = (banned ? `<div class="fair-ban">⛔️ <b>Аккаунт заблокирован за нечестную игру.</b>` +
+          `<span>Выигрыши возвращены соперникам, баланс изъят. Если это ошибка — напишите в поддержку.</span></div>` : '') +
+        (f ? `<div class="label">ЧЕСТНАЯ ИГРА</div><div class="fair-card"><div class="fair-nums">` +
+          `<div><b>${w.banned}</b><span>заблокировано<br>за неделю</span></div>` +
+          `<div><b>${usd(w.refunded_cents)}</b><span>возвращено<br>игрокам</span></div>` +
+          `<div><b>${f.money_games}</b><span>партий на деньги<br>проверено</span></div></div>` +
+          `<p>Каждую партию на деньги проверяет движок. Читер теряет баланс и аккаунт навсегда, а его соперники получают ставки назад.` +
+          (a.banned ? ` Всего с запуска заблокировано ${a.banned}, возвращено ${usd(a.refunded_cents)}.` : '') + `</p></div>` : '');
+    };
+    draw(fairCache);
+    const f = await api('/api/app/fairplay');
+    if (f && f.ok) { fairCache = f; draw(f); }
   }
   function renderTrust(me) {
     const t = me && me.trust; if (!t) { $('profTrust').innerHTML = ''; return; }
@@ -587,9 +624,10 @@
     }
     const rows = r.items.map((g, i) => {
       const o = OUTCOME[g.outcome] || [g.outcome, ''];
-      return `<button class="li tap" data-i="${i}"${g.reported ? ' disabled' : ''}><span class="grow"><span class="${o[1]}">${o[0]}</span> · ${esc(g.opponent)}` +
+      const off = g.reported || g.opponent_cheat;
+      return `<button class="li tap" data-i="${i}"${off ? ' disabled' : ''}><span class="grow"><span class="${o[1]}">${o[0]}</span> · ${esc(g.opponent)}` +
         `<small>${esc(g.tc)}${g.stake_cents ? ' · ' + usd(g.stake_cents) : ''} · ${esc(fmtWhen(g.at))}</small></span>` +
-        (g.reported ? '<span class="tag">отправлена</span>' : '') + '</button>';
+        (g.opponent_cheat ? '<span class="tag bad">наказан<br>за читы</span>' : g.reported ? '<span class="tag">отправлена</span>' : '') + '</button>';
     }).join('');
     sheet(`<h3>Жалоба на партию</h3><p>Выберите партию. Жалобу разберёт администратор, результат придёт в чат с ботом.</p>` +
       `<div class="list">${rows}</div>`, (el) => {
@@ -732,6 +770,8 @@
       `<div class="label">КОНТРОЛЬ ВРЕМЕНИ</div>${seg('tc', TOUR_TC_LIST, f.tc)}` +
       `<div class="label">МЕСТ</div>${seg('size', [[8, '8'], [16, '16'], [32, '32']], f.size)}` +
       `<div class="label">СТАРТ ЧЕРЕЗ</div>${seg('start', [[10, '10 мин'], [30, '30 мин'], [60, '1 ч'], [180, '3 ч'], [1440, 'сутки']], f.start)}` +
+      `<div class="label">ИЛИ ТОЧНАЯ ДАТА И ВРЕМЯ</div><input class="field" type="datetime-local" id="tcAt" aria-label="Дата и время старта">` +
+      `<div class="hint" id="tcAtHint">по времени вашего телефона</div>` +
       `<div class="label">ВЗНОС</div><label class="amount"><span>$</span><input id="tcFee" inputmode="decimal" value="1" aria-label="Взнос"></label>` +
       `<label class="check"><input type="checkbox" id="tcAnnounce" checked> Сообщить всем игрокам в боте</label>` +
       `<label class="check"><input type="checkbox" id="tcVerified"> Только для игроков с галочкой ✔</label>` +
@@ -743,12 +783,26 @@
         s.querySelectorAll('button').forEach((x) => x.setAttribute('aria-selected', String(x === b)));
       }; });
       el.querySelector('#tcBack').onclick = closeSheet;
+      const atIn = el.querySelector('#tcAt'), pad = (n) => String(n).padStart(2, '0'), loc = (d) =>
+        `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      atIn.min = loc(new Date(Date.now() + 5 * 60000)); atIn.max = loc(new Date(Date.now() + 90 * 86400000));
+      atIn.oninput = () => {   // выбрана точная дата — кнопки «через N минут» не действуют
+        atIn.classList.remove('err');
+        const d = atIn.value ? new Date(atIn.value) : null;
+        $('tcAtHint').textContent = d ? 'Старт ' + d.toLocaleString('ru-RU', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }) : 'по времени вашего телефона';
+        el.querySelectorAll('.seg[data-f="start"] button').forEach((x) => x.setAttribute('aria-selected', d ? 'false' : String(+x.dataset.v === f.start)));
+      };
+      el.querySelector('.seg[data-f="start"]').addEventListener('click', () => { atIn.value = ''; $('tcAtHint').textContent = 'по времени вашего телефона'; });
       el.querySelector('#tcOk').onclick = async () => {
         const title = el.querySelector('#tcTitle').value.trim(), fee = toCents(el.querySelector('#tcFee').value);
         if (!title) { el.querySelector('#tcTitle').classList.add('err'); haptic('error'); return; }
         if (!(fee >= 50)) { el.querySelector('.amount').classList.add('err'); haptic('error'); return; }
+        const atv = el.querySelector('#tcAt').value, at = atv ? new Date(atv) : null;
+        if (at && !(at - Date.now() >= 5 * 60000 && at - Date.now() <= 90 * 86400000)) {
+          el.querySelector('#tcAt').classList.add('err'); $('tcAtHint').textContent = 'Не раньше чем через 5 минут и не позже чем через 90 дней'; haptic('error'); return;
+        }
         const r = await api('/api/app/admin/tournaments', { title, tc: f.tc, entry_cents: fee, max_players: f.size, start_in_min: f.start,
-          announce: el.querySelector('#tcAnnounce').checked, verified_only: el.querySelector('#tcVerified').checked, league: f.league });
+          announce: el.querySelector('#tcAnnounce').checked, verified_only: el.querySelector('#tcVerified').checked, league: f.league, start_at: at ? at.toISOString() : null });
         if (!r.ok) { toast(errText(r)); return; }
         haptic('ok'); closeSheet(); toast('Турнир создан'); state.tour = r.id; go('tournament');
       };
@@ -968,6 +1022,76 @@
     });
   }
   $('admMl').addEventListener('click', () => { haptic('select'); mlSheet(); });
+  // Выплаты: выигрыши на проверке и пары с признаками сговора
+  async function holdsSheet() {
+    sheet('<p>Загружаем…</p>');
+    const [h, c] = await Promise.all([api('/api/app/admin/holds'), api('/api/app/admin/collusion')]);
+    if (!h.ok) { closeSheet(); toast(errText(h)); return; }
+    const review = h.items.filter((x) => x.status === 'review'), waiting = h.items.filter((x) => x.status === 'held');
+    const tour = (x) => x.kind === 'tournament';
+    const holdRow = (x) => `<div class="hold"><div class="hold-top"><b>${esc(x.winner.name)}</b> ${tour(x) ? '— приз турнира' : `выиграл у <b>${esc(x.loser.name)}</b>`}<span class="val">+${usd(x.amount_cents)}</span></div>` +
+      `<small>${tour(x) ? `турнир №${esc(String(x.tournament_id))}` : `ставка ${usd(x.stake_cents)} · партия ${esc(x.match_id)}`}</small>` +
+      (x.reasons.length ? `<ul>${x.reasons.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>` : '') +
+      (x.status === 'review' ? `<button class="v-chip ${x.verdict ? x.verdict.light : 'gray'}" data-who="${esc(x.winner.id)}">` +
+        `${x.verdict ? V_ICON[x.verdict.light] + ' ' + esc(x.verdict.title) + (x.verdict.light !== 'gray' ? ` · ${x.verdict.score}/10` : '') : 'Карточка проверки'} — открыть ›</button>` : '') +
+      (x.status === 'review' ? `<div class="btns"><button class="cta ghost" data-hold="${esc(x.match_id)}" data-act="refund" data-tour="${tour(x) ? 1 : ''}">${tour(x) ? 'Не выплачивать' : 'Вернуть проигравшему'}</button>` +
+        `<button class="cta" data-hold="${esc(x.match_id)}" data-act="pay">Выплатить</button></div>` : '') + `</div>`;
+    const pairs = (c.ok ? c.items : []).map((p) => `<div class="hold"><div class="hold-top"><b>${esc(p.winner.name)}</b> ← <b>${esc(p.loser.name)}</b><span class="muted-s">${p.games} партий</span></div>` +
+      `<ul>${p.flags.map((r) => `<li>${esc(r)}</li>`).join('')}</ul></div>`).join('');
+    const m = h.money || {};
+    const moneyBox = h.money ? `<div class="rows">` +
+      `<div><span>Должны игрокам (балансы, заморожено, на проверке)</span><b>${usd(m.owed)}</b></div>` +
+      `<div><span>— из них на проверке</span><b>${usd(m.held)}</b></div>` +
+      `<div><span>Заработано комиссией за 30 дней</span><b>${usd(m.fees_30d)}</b></div>` +
+      `<div><span>Заработано комиссией всего</span><b>${usd(m.fees)}</b></div>` +
+      (m.withheld ? `<div><span>Невыплаченные призы нарушителей</span><b>${usd(m.withheld)}</b></div>` : '') +
+      `</div><p class="muted-s">В кассе @CryptoBot должно быть не меньше, чем «должны игрокам».</p>` : '';
+    sheet(`<h3>Выплаты</h3>` + moneyBox +
+      `<p class="muted-s">Выигрыш в партии на деньги и приз турнира приходят после проверки партий. Здесь — те, где проверка нашла причины.</p>` +
+      `<div class="label">НА РУЧНОЙ ПРОВЕРКЕ · ${review.length}</div>${review.map(holdRow).join('') || '<p class="muted-s">Нет</p>'}` +
+      `<div class="label">ЖДУТ АВТОПРОВЕРКИ · ${waiting.length}</div>${waiting.map(holdRow).join('') || '<p class="muted-s">Нет</p>'}` +
+      `<div class="label">ВОЗМОЖНЫЙ СГОВОР ЗА 30 ДНЕЙ</div>${pairs || '<p class="muted-s">Подозрительных пар нет</p>'}` +
+      `<div class="btns"><button class="cta ghost" id="hdClose">Закрыть</button></div>`, (el) => {
+      el.classList.add('tall');
+      el.querySelector('#hdClose').onclick = closeSheet;
+      el.querySelectorAll('[data-who]').forEach((b) => { b.onclick = () => { haptic('select'); dossierSheet(b.dataset.who); }; });
+      el.querySelectorAll('[data-hold]').forEach((b) => { b.onclick = async () => {
+        const pay = b.dataset.act === 'pay';
+        if (!confirm(pay ? 'Выплатить?' : b.dataset.tour ? 'Не выплачивать приз турнира?' : 'Не выплачивать выигрыш и вернуть ставку проигравшему?')) return;
+        const r = await api(`/api/app/admin/holds/${encodeURIComponent(b.dataset.hold)}`, { action: b.dataset.act });
+        if (!r.ok) { toast(r.error === 'already_decided' ? 'Уже решено' : errText(r)); return; }
+        haptic('ok'); toast(pay ? 'Выплачено' : b.dataset.tour ? 'Приз не выплачен' : 'Ставка возвращена проигравшему'); holdsSheet();
+      }; });
+    });
+  }
+  $('admHolds').addEventListener('click', () => { haptic('select'); holdsSheet(); });
+  // Пост «Честная игра» для канала: текст, копирование, публикация (если задан FAIRPLAY_CHANNEL)
+  async function fairSheet() {
+    sheet('<p>Загружаем…</p>');
+    const f = await api('/api/app/admin/fairplay');
+    if (!f.ok) { closeSheet(); toast(errText(f)); return; }
+    const plain = f.text.replace(/<[^>]+>/g, '');
+    const html = esc(f.text).replace(/&lt;b&gt;/g, '<b>').replace(/&lt;\/b&gt;/g, '</b>').replace(/\n/g, '<br>');
+    sheet(`<h3>Пост «Честная игра»</h3>` +
+      `<p class="muted-s">${f.channel ? `Публикуется сам каждый понедельник в ${esc(f.channel)}.` : 'Канал не задан: чтобы бот публиковал сам, добавьте его админом канала и укажите FAIRPLAY_CHANNEL на сервере. Пока — скопируйте текст.'}</p>` +
+      `<div class="fair-post">${html}</div>` +
+      `<div class="btns"><button class="cta ghost" id="fpCopy">Скопировать</button>` +
+      (f.channel ? `<button class="cta" id="fpPost">Опубликовать сейчас</button>` : `<button class="cta ghost" id="fpClose">Закрыть</button>`) + `</div>`, (el) => {
+      el.querySelector('#fpCopy').onclick = async () => {
+        try { await navigator.clipboard.writeText(plain); toast('Текст скопирован'); }
+        catch (e) { toast('Не удалось скопировать — выделите текст вручную'); }
+      };
+      const c = el.querySelector('#fpClose'); if (c) c.onclick = closeSheet;
+      const pb = el.querySelector('#fpPost');
+      if (pb) pb.onclick = async () => {
+        if (!confirm('Опубликовать пост в канал сейчас?')) return;
+        pb.disabled = true; const r = await api('/api/app/admin/fairplay/post', {}); pb.disabled = false;
+        if (!r.ok) { toast(r.error === 'send_failed' ? 'Не отправилось: бот админ канала?' : errText(r)); return; }
+        haptic('ok'); toast('Опубликовано');
+      };
+    });
+  }
+  $('admFair').addEventListener('click', () => { haptic('select'); fairSheet(); });
 
   // досье игрока
   async function dossierSheet(id) {
@@ -975,7 +1099,7 @@
     const d = await api(`/api/app/admin/player/${encodeURIComponent(id)}`);
     if (!d.ok) { closeSheet(); toast(d.error === 'not_found' ? 'Игрок не найден' : errText(d)); return; }
     const p = d.player, s = d.stats;
-    const status = p.banned ? '<b class="neg">забанен</b>' : (p.temp_banned_until && new Date(p.temp_banned_until) > new Date() ? `<b class="neg">бан до ${esc(fmtWhen(p.temp_banned_until))}</b>` : '<b>активен</b>');
+    const status = p.banned ? `<b class="neg">${p.ban_reason === 'cheat' ? 'забанен за читы' : 'забанен'}</b>` : (p.temp_banned_until && new Date(p.temp_banned_until) > new Date() ? `<b class="neg">бан до ${esc(fmtWhen(p.temp_banned_until))}</b>` : '<b>активен</b>');
     const games = d.games.map((g) => {
       const o = OUTCOME[g.outcome] || [g.outcome, ''];
       const btn = g.analysis ? `<button class="mini-btn" data-re="${esc(g.match_id)}">Пере-анализ</button>` : '';
@@ -986,6 +1110,7 @@
     sheet(`<div class="head"><span class="avatar lg">${esc(initials(p.name))}</span><span class="grow"><b>${esc(p.name)}${vb(p.badge) + lv(p)}</b><small>ID ${esc(p.id)} · ${esc(tr.tier_name || '')}${tr.phone_verified ? ' · номер подтверждён' : ''}</small></span>` +
       `<button class="mini-btn" id="dGold">${p.badge === 'admin' ? 'Снять ⭐' : 'Выдать ⭐'}</button></div>` +
       (tr.wager_left_cents ? `<p class="muted-s">Осталось отыграть ${usd(tr.wager_left_cents)}, можно вывести ${usd(tr.withdrawable_cents)}</p>` : '') +
+      verdictBlock(d.verdict) +
       `<div class="stats"><div><b>${p.elo}</b><span>ELO</span></div><div><b>${usd(p.balance_cents)}</b><span>баланс</span></div>` +
       `<div><b>${s.avg_cpl != null ? s.avg_cpl : '—'}</b><span>средний CPL</span></div></div>` +
       `<div class="rows"><div><span>Статус</span>${status}</div>` +
@@ -995,6 +1120,7 @@
       `<div><span>Проанализировано</span><b>${s.analyzed}</b></div>` +
       `<div><span>Жалоб на игрока (открыто)</span><b>${d.reports.against} (${d.reports.open})</b></div></div>` + acBlock(p, d.anticheat) + mlBlock(d.ml) +
       `<div class="label">ПОСЛЕДНИЕ ПАРТИИ</div><div class="list" data-empty="Партий нет">${games}</div>` +
+      (p.ban_reason !== 'cheat' ? `<button class="cta danger wide" id="dPunish">⚖️ Наказать за читы</button>` : '') +
       `<div class="btns three"><button class="cta ghost" id="dElo">ELO</button><button class="cta ghost" id="dBal">Баланс</button>` +
       `<button class="cta ${p.banned ? '' : 'danger'}" id="dBan">${p.banned ? 'Разбанить' : 'Забанить'}</button></div>`, (el) => {
       el.classList.add('tall');
@@ -1006,6 +1132,8 @@
       };
       el.querySelector('#dBal').onclick = () => balanceSheet(p);
       el.querySelector('#dBan').onclick = () => banSheet(p);
+      const pun = el.querySelector('#dPunish');
+      if (pun) pun.onclick = () => { haptic('select'); punishSheet(p); };
       el.querySelectorAll('[data-re]').forEach((b) => { b.onclick = () => reanalyze(b.dataset.re, b); });
       const clr = el.querySelector('#dClear');
       if (clr) clr.onclick = async () => {
@@ -1018,6 +1146,34 @@
   }
   // Античит: за что начислены очки в последних партиях
   const AC_LEVEL = ['чисто', 'точнее обычного', 'подозрительно', 'как движок'];
+  // Карточка проверки: светофор, вывод простым языком и признаки «этот игрок / обычно у его уровня»
+  const V_ICON = { red: '🔴', yellow: '🟡', green: '🟢', gray: '⚪️' };
+  function verdictBlock(v) {
+    if (!v) return '';
+    const head = `<div class="verdict ${v.light}"><div class="v-top"><span class="v-ic">${V_ICON[v.light] || ''}</span><b>${esc(v.title)}</b>` +
+      (v.light !== 'gray' ? `<span class="v-score">${v.score} из 10</span>` : '') + `</div><p>${esc(v.advice)}</p></div>`;
+    if (!v.signals || !v.signals.length) return `<div class="label">ПРОВЕРКА НА ЧИТЫ</div>` + head;
+    const bar = (s) => {
+      if (s.you == null || s.norm == null || s.key === 'jump') return '';
+      const max = Math.max(Number(s.you), Number(s.norm), 1) * 1.1;
+      const w = (x) => Math.max(3, Math.round(Number(x) / max * 100));
+      const lbl = s.key === 'flagged' ? 'проверено партий' : 'обычно у его уровня';
+      const pc = s.unit === '%' ? '%' : '';
+      return `<div class="v-bars"><div><span>${lbl}</span><i style="width:${w(s.norm)}%"></i><em>${esc(String(s.norm)) + pc}</em></div>` +
+        `<div class="me"><span>этот игрок</span><i style="width:${w(s.you)}%"></i><em>${esc(String(s.you)) + pc}</em></div>` +
+        (s.unit && !pc ? `<small>${esc(s.unit)}</small>` : '') + `</div>`;
+    };
+    const rows = v.signals.map((s) => `<div class="sig ${s.bad ? (s.strength >= 2 ? 'bad strong' : 'bad') : 'ok'}">` +
+      `<div class="sig-top"><span class="sig-ic">${s.bad ? '✗' : '✓'}</span><b>${esc(s.title)}</b>` +
+      (s.bad ? `<span class="sig-w">${s.strength >= 2 ? 'сильный признак' : 'слабый признак'}</span>` : '') + `</div>` +
+      `<p>${esc(s.text)}</p>${s.bad ? bar(s) : ''}</div>`).join('');
+    return `<div class="label">ПРОВЕРКА НА ЧИТЫ · ПО ${v.games} ПАРТИЯМ</div>` + head + rows +
+      `<details class="v-help"><summary>Как принимать решение</summary><ul>` +
+      `<li>🔴 и 3+ сильных признака — бан, выигрыш не выплачивать, ставки вернуть соперникам.</li>` +
+      `<li>🟡 — задержать выигрыш, дать сыграть ещё 5 партий без денег и открыть карточку снова.</li>` +
+      `<li>🟢 — выплатить.</li>` +
+      `<li>Сомневаетесь — не баньте. Ошибочный бан честного игрока вредит сильнее, чем пропущенный читер.</li></ul></details>`;
+  }
   function acBlock(p, events) {
     const rows = (events || []).map((e) => {
       const lv = e.level == null ? 'не оценена' : AC_LEVEL[e.level];
@@ -1071,6 +1227,46 @@
         const r = await api(`/api/app/admin/player/${encodeURIComponent(p.id)}/balance`, { cents: sign * c, comment: el.querySelector('#balNote').value });
         if (!r.ok) { toast(errText(r)); return; }
         haptic('ok'); toast(`${sign > 0 ? 'Зачислено' : 'Списано'} ${usd(c)}`); dossierSheet(p.id); loadAdmList(); loadAdmOverview();
+      };
+    });
+  }
+  // Наказание за читы: сначала план (кому сколько вернётся), потом подтверждение
+  async function punishSheet(p, days = 30) {
+    sheet('<p>Считаем…</p>');
+    const r = await api(`/api/app/admin/player/${encodeURIComponent(p.id)}/punish?days=${days}`);
+    if (!r.ok) { dossierSheet(p.id); toast(errText(r)); return; }
+    const back = r.victims.reduce((a, v) => a + v.cents, 0);
+    const vrows = r.victims.map((v) => `<div class="li"><span class="grow">${esc(v.name)}<small class="wrap">` +
+      [v.games ? `${v.games} парт. выплачено читеру` : '', v.held ? `${v.held} на проверке` : '', v.elo ? `рейтинг +${v.elo}` : ''].filter(Boolean).join(' · ') +
+      `</small></span><b class="pos">${v.cents ? '+' + usd(v.cents) : ''}</b></div>`).join('');
+    sheet(`<h3>Наказать ${esc(r.name)} за читы?</h3>` +
+      `<div class="seg" id="pDays">${[7, 30, 90].map((d) => `<button aria-selected="${d === days}" data-d="${d}">${d} дней</button>`).join('')}</div>` +
+      `<p class="muted-s">Выигрыши за этот срок вернутся его соперникам.</p>` +
+      `<div class="rows">` +
+      `<div><span>Баланс читера</span><b>${usd(r.balance_cents)}</b></div>` +
+      (r.withdraw_pending_cents ? `<div><span>Заявки на вывод — отменить</span><b>${usd(r.withdraw_pending_cents)}</b></div>` : '') +
+      (r.held_count ? `<div><span>Выигрыши на проверке — не выплачивать</span><b>${r.held_count} · ${usd(r.held_cents)}</b></div>` : '') +
+      `<div><span>Уже выплачено ему за ${r.days} дн.</span><b>${r.paid_games} · ${usd(r.paid_cents)}</b></div>` +
+      `<div><span>Вернётся пострадавшим</span><b class="pos">${usd(back)}</b></div>` +
+      (r.fees_refunded ? `<div><span>— из них комиссия от приложения</span><b>${usd(r.fees_refunded)}</b></div>` : '') +
+      `<div><span>Изъять в пользу приложения</span><b>${usd(r.confiscated_cents)}</b></div></div>` +
+      (r.to_victims_from_balance + (r.withdraw_pending_cents || 0) < r.paid_cents ? `<p class="muted-s">Денег на балансе не хватает, чтобы вернуть всё: пострадавшие получат, сколько есть, начиная с последних партий.</p>` : '') +
+      (r.locked_cents ? `<p class="muted-s">Заморожено в идущих партиях ${usd(r.locked_cents)} — останется до их конца.</p>` : '') +
+      `<div class="label">ПОСТРАДАВШИЕ · ${r.victims.length}</div><div class="list" data-empty="Пострадавших за этот срок нет">${vrows}</div>` +
+      `<p class="muted-s">Игрок будет заблокирован навсегда с отметкой «за читы». Пострадавшие получат уведомление. Отменить деньги потом нельзя.</p>` +
+      `<div class="btns"><button class="cta ghost" id="pBack">Назад</button><button class="cta danger" id="pOk">Наказать</button></div>`, (el) => {
+      el.classList.add('tall');
+      el.querySelectorAll('[data-d]').forEach((b) => { b.onclick = () => punishSheet(p, Number(b.dataset.d)); });
+      el.querySelector('#pBack').onclick = () => dossierSheet(p.id);
+      el.querySelector('#pOk').onclick = async () => {
+        if (!confirm(`Наказать ${r.name}? Деньги вернутся пострадавшим, это нельзя отменить.`)) return;
+        const b = el.querySelector('#pOk'); b.disabled = true;
+        const x = await api(`/api/app/admin/player/${encodeURIComponent(p.id)}/punish`, { days });
+        b.disabled = false;
+        if (!x.ok) { toast(x.error === 'already_punished' ? 'Уже наказан' : errText(x)); return; }
+        haptic('warning');
+        toast(`Наказан. Пострадавшим ${usd(x.victims.reduce((a, v) => a + v.cents, 0))}` + (x.skipped_withdrawals && x.skipped_withdrawals.length ? ', один вывод уже уходит — проверьте заявки' : ''));
+        dossierSheet(p.id); loadAdmList(); loadAdmOverview();
       };
     });
   }
@@ -1151,7 +1347,7 @@
     go('lobby');
     const me = await loadMe();
     if (!me) return;
-    if (me.ban) toast('Доступ к играм ограничен');
+    if (me.ban) toast(me.ban_kind === 'cheat' ? 'Аккаунт заблокирован за нечестную игру' : 'Доступ к играм ограничен');
     // Вернулись в приложение во время поиска — продолжаем с того же места
     const st = await api('/api/app/search/status');
     if (st.ok && (st.state === 'queued' || st.state === 'found')) { state.searchStarted = Date.now(); go('search'); applyStatus(st); }
