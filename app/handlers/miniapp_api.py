@@ -132,6 +132,8 @@ async def api_me(u: TgUser = Depends(current_user)):
         total = await conn.fetchval("SELECT COUNT(*) FROM users WHERE is_banned = 0")
         from app.core import rating as rating_mod
         seasonal = await rating_mod.profile(conn, u.id, elo)
+        ban_kind = await conn.fetchval("SELECT ban_reason FROM users WHERE tg_id = $1 AND is_banned = 1", u.id)
+        fp_ack = await conn.fetchval("SELECT fairplay_ack_at IS NOT NULL FROM users WHERE tg_id = $1", u.id)
         rows = await conn.fetch(
             """SELECT result, white_tg_id FROM games
                WHERE (white_tg_id=$1 OR black_tg_id=$1) AND COALESCE(is_bot_game, FALSE) = FALSE
@@ -159,6 +161,7 @@ async def api_me(u: TgUser = Depends(current_user)):
         "ok": True, "id": u.id, "name": u.name, "elo": elo,
         "position": int(pos or 0) + 1, "players": int(total or 0),
         "balance_cents": bal, "locked_cents": locked,
+        "held_cents": await __import__("app.core.escrow", fromlist=["x"]).held_cents(u.id),
         "games": games, "wins": wins, "draws": draws, "losses": games - wins - draws,
         "win_streak": streak, "rating_pool": get_rating_pool(elo),
         **seasonal,   # level, calibration, season, awards, season_history
@@ -166,6 +169,8 @@ async def api_me(u: TgUser = Depends(current_user)):
         "limits": {"min_deposit_cents": MIN_DEPOSIT_CENTS, "min_withdraw_cents": MIN_WITHDRAW_CENTS,
                    "min_stake_cents": MIN_STAKE_CENTS, "commission_bps": COMMISSION_BPS},
         "ban": await ban_reason(u.id),
+        "ban_kind": ban_kind,   # "cheat" — заблокирован за читы
+        "fairplay_ack": bool(fp_ack),   # правила честной игры приняты (иначе перед игрой на деньги — экран правил)
         "trust": await __import__("app.core.trust", fromlist=["x"]).status(u.id),
         "bot_username": bh.BOT_USERNAME or "",
         "is_admin": bh._is_admin(u.id),
@@ -174,12 +179,15 @@ async def api_me(u: TgUser = Depends(current_user)):
 
 @app.get("/api/app/top")
 async def api_top(scope: str = "all", u: TgUser = Depends(current_user)):
+    from app.core import rating as rating_mod
     conn = await db_connect()
     try:
         if scope == "season":
             rows = await conn.fetch(
-                """SELECT tg_id, username, elo FROM users WHERE is_banned = 0 AND COALESCE(season_games, 0) > 0
-                     AND COALESCE(placement_left, 0) = 0 ORDER BY elo DESC LIMIT 20""")
+                """SELECT tg_id, username, elo FROM users WHERE is_banned = 0 AND COALESCE(season_games, 0) >= $1
+                     AND COALESCE(placement_left, 0) = 0
+                     ORDER BY elo DESC, COALESCE(season_wins, 0) DESC, COALESCE(season_peak, elo) DESC, tg_id LIMIT 20""",
+                rating_mod.SEASON_MIN_GAMES)   # те же правила, что и в итогах сезона
         elif scope == "week":
             rows = await conn.fetch(
                 """SELECT u.tg_id, u.username, u.elo FROM users u
@@ -279,6 +287,12 @@ async def _check_stake(uid: str, stake: int):
         left = await calibration_left(uid)
         if left:
             return fail("calibration_required", played=PLACEMENT_GAMES - left, of=PLACEMENT_GAMES)
+        from app.core import fairplay
+        if not await fairplay.acked(uid):
+            return fail(fairplay.ACK_ERROR)
+        from app.core import links
+        if await links.money_block(uid):
+            return fail("linked_banned", 403)
         top = await trust.max_stake(uid)
         if stake > top:
             return fail("stake_limit", max_cents=top)
@@ -635,6 +649,96 @@ async def api_admin_report_resolve(rid: int, body: ReportResolveIn, a: TgUser = 
     return _out(res, 409)
 
 
+class HoldIn(BaseModel):
+    action: str   # pay | refund
+
+
+class DeviceIn(BaseModel):
+    device_id: str = ""
+
+
+@app.post("/api/app/device")
+async def api_device(body: DeviceIn, request: Request, u: TgUser = Depends(current_user)):
+    """Приложение открыто: запоминаем устройство и сеть (только хэши) — для поиска вторых аккаунтов."""
+    from app.core import links
+    from app.middleware.rate_limit import client_ip
+    await links.record(u.id, body.device_id, client_ip(request))
+    return {"ok": True}
+
+
+@app.post("/api/app/admin/player/{tg_id}/links/clear")
+async def api_admin_links_clear(tg_id: str, a: TgUser = Depends(admin_user)):
+    from app.core import links
+    return await links.clear(tg_id, a.id)
+
+
+@app.post("/api/app/fairplay/ack")
+async def api_fairplay_ack(u: TgUser = Depends(current_user)):
+    from app.core import fairplay
+    return await fairplay.ack(u.id)
+
+
+@app.get("/api/app/fairplay")
+async def api_fairplay(u: TgUser = Depends(current_user)):
+    """Честная игра: сколько заблокировано за читы и сколько возвращено игрокам (без имён)."""
+    from app.core import fairplay
+    return await fairplay.stats(7)
+
+
+@app.get("/api/app/admin/fairplay")
+async def api_admin_fairplay(a: TgUser = Depends(admin_user)):
+    from app.core import fairplay
+    s = await fairplay.stats(7)
+    return {**s, "text": fairplay.post_text(s), "channel": fairplay.CHANNEL or None}
+
+
+@app.post("/api/app/admin/fairplay/post")
+async def api_admin_fairplay_post(a: TgUser = Depends(admin_user)):
+    from app.core import fairplay
+    return _out(await fairplay.post_now(), 409)
+
+
+class PunishIn(BaseModel):
+    days: int = 30
+
+
+@app.get("/api/app/admin/player/{tg_id}/punish")
+async def api_admin_punish_preview(tg_id: str, days: int = 30, a: TgUser = Depends(admin_user)):
+    """Что будет при наказании за читы: кому сколько вернётся, сколько изъять."""
+    from app.core import punish
+    return _out(await punish.preview(tg_id, max(1, min(int(days), 365))), 404)
+
+
+@app.post("/api/app/admin/player/{tg_id}/punish")
+async def api_admin_punish(tg_id: str, body: PunishIn, a: TgUser = Depends(admin_user)):
+    from app.core import punish
+    res = await punish.execute(tg_id, a.id, max(1, min(int(body.days), 365)))
+    if res.get("ok"):
+        print(f"[Admin] {a.id} наказал {tg_id} за читы")
+    return _out(res, 409)
+
+
+@app.get("/api/app/admin/holds")
+async def api_admin_holds(a: TgUser = Depends(admin_user)):
+    from app.core import escrow
+    return await escrow.list_review()
+
+
+@app.post("/api/app/admin/holds/{match_id}")
+async def api_admin_hold_decide(match_id: str, body: HoldIn, a: TgUser = Depends(admin_user)):
+    from app.core import escrow
+    res = await escrow.decide(match_id, body.action, a.id)
+    if res.get("ok"):
+        print(f"[Admin] {a.id}: выигрыш по партии {match_id} — {body.action}")
+    return _out(res)
+
+
+@app.get("/api/app/admin/collusion")
+async def api_admin_collusion(a: TgUser = Depends(admin_user)):
+    from app.core import escrow
+    return {"ok": True, "items": await escrow.scan_pairs()}
+
+
 @app.get("/api/app/admin/ml")
 async def api_admin_ml(a: TgUser = Depends(admin_user)):
     return await ml_detector.status()
@@ -661,12 +765,13 @@ class TournamentIn(BaseModel):
     announce: bool = False
     verified_only: bool = False
     league: Optional[str] = None
+    start_at: Optional[str] = None   # точная дата и время старта, ISO в UTC
 
 
 @app.post("/api/app/admin/tournaments")
 async def api_admin_tournament_create(body: TournamentIn, a: TgUser = Depends(admin_user)):
     res = await tournaments.create(a.id, body.title, body.tc, body.entry_cents, body.max_players, body.start_in_min, body.announce,
-                                   body.verified_only, body.league)
+                                   body.verified_only, body.league, body.start_at)
     if res.get("ok"):
         print(f"[Admin] {a.id} создал турнир {res['id']} «{body.title}» (Mini App)")
     return _out(res)

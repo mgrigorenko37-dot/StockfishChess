@@ -144,20 +144,18 @@ async def get_match_info(match_id: str):
             if not game:
                 return {"success": False, "error": "Match not found"}
 
+            # Открыто без входа: только то, что нужно для заголовка страницы (без Telegram-id игроков)
             return {
                 "success": True,
                 "match_id": match_id,
-                "white_tg_id": game['white_tg_id'],
-                "black_tg_id": game['black_tg_id'],
                 "result": game['result'],
-                "fen": game['fen'],
                 "base_sec": game['base_sec'],
                 "inc_sec": game['inc_sec'],
                 "is_bot_game": game['is_bot_game']
             }
     except Exception as e:
         print(f"[API] Error in get_match_info: {e}")
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": "internal"}
 
 @app.get("/static/ping")
 async def static_ping():
@@ -747,12 +745,18 @@ async def ws_game(ws: WebSocket, mid: str,
                     else: match.pgn += f"{san_move} "
                     try:
                         # ✅ ИСПОЛЬЗУЕМ ТОЛЬКО СЕРВЕРНОЕ ВРЕМЯ
+                        from app.core import fairplay_live
+                        _c = 'w' if is_white_move else 'b'
+                        away_ms, back_ms, switched = fairplay_live.on_move(match, _c, server_move_start)
                         match.move_times.append({
                         "match_id": match.id, "tg_id": match.sockets.get(ws),
-                        "color": 'w' if is_white_move else 'b',
+                        "color": _c,
                         "move_number": move_number, "move_san": san_move,
-                        "duration_ms": int(server_elapsed_since_last_move)
+                        "duration_ms": int(server_elapsed_since_last_move),
+                        "away_ms": away_ms, "back_ms": back_ms
                         })
+                        if switched:
+                            asyncio.create_task(fairplay_live.on_switch(match, _c, match.sockets.get(ws), ws))
                     except Exception as e:
                         print(f"[MoveTime] Ошибка: {e}")
                 except Exception as e:
@@ -1082,6 +1086,24 @@ async def ws_game(ws: WebSocket, mid: str,
                         await ws.send_text(json.dumps({
                             "type": "error",
                             "message": f"Недостаточно средств. Требуется: ${stake_cents/100:.2f}"
+                        }))
+                        continue
+                    from app.core import fairplay
+                    from app.core import links
+                    _lc = await db_connect()
+                    try:
+                        _blocked = (await links.money_block(requester_id, _lc) or await links.money_block(opponent_id, _lc)
+                                    or await links.same_device(_lc, requester_id, opponent_id))
+                    finally:
+                        await db_release(_lc)
+                    if _blocked:
+                        await ws.send_text(json.dumps({"type": "error", "code": "linked",
+                            "message": "Реванш на деньги недоступен: аккаунты связаны (тот же телефон или блокировка). Сыграйте без ставки."}))
+                        continue
+                    if not await fairplay.acked(requester_id) or not await fairplay.acked(opponent_id):
+                        await ws.send_text(json.dumps({
+                            "type": "error", "code": fairplay.ACK_ERROR,
+                            "message": "Реванш на деньги — после того, как оба игрока примут правила честной игры (лобби → ставка)"
                         }))
                         continue
 
@@ -1425,6 +1447,10 @@ async def ws_game(ws: WebSocket, mid: str,
                         timestamp_to_check = match.white_blur_timestamp
                     else:
                         timestamp_to_check = match.black_blur_timestamp
+
+                    # Проверка во время партии: сколько своего хода он провёл вне игры
+                    from app.core import fairplay_live
+                    fairplay_live.on_focus(match, player_color_char, timestamp_to_check, current_time)
 
                     # Если есть метка времени "ухода"
                     if timestamp_to_check > 0.0:
