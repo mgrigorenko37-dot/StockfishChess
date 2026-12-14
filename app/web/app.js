@@ -603,6 +603,20 @@ function connect() {
       return;
     }
 
+    // Честная игра: вышел из игры во время своего хода в партии на деньги — предупреждаем один раз
+    if (msg.type === 'fairplay_notice') {
+      if (!document.getElementById('fpNotice')) {
+        const n = document.createElement('div');
+        n.id = 'fpNotice'; n.className = 'fp-notice'; n.setAttribute('role', 'alert');
+        n.innerHTML = '<b>👁 Честная игра</b><span></span><button type="button" aria-label="Закрыть">Понятно</button>';
+        n.querySelector('span').textContent = msg.text || '';
+        n.querySelector('button').onclick = () => n.remove();
+        document.body.appendChild(n);
+        try { window.Telegram && Telegram.WebApp && Telegram.WebApp.HapticFeedback.notificationOccurred('warning'); } catch (e) {}
+      }
+      return;
+    }
+
     if (msg.type === 'waiting_for_opponent') {
       isGameLive = false;
       document.getElementById('status').textContent = '⌛️ Ожидаем присоединения соперника...';
@@ -652,6 +666,7 @@ function connect() {
       if (msg.payout !== undefined && msg.payout !== 0) {
         if (msg.payout > 0) {
           resultText += `\n💰 Выигрыш: +$${(msg.payout / 100).toFixed(2)}`;
+          if (msg.payout_held) resultText += ' — на проверке, придёт на баланс через пару минут';
         } else {
           resultText += `\n💸 Проигрыш: $${(Math.abs(msg.payout) / 100).toFixed(2)}`;
         }
