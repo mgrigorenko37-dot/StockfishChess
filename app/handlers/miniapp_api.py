@@ -14,8 +14,8 @@ from typing import Optional
 
 from aiogram.utils.web_app import safe_parse_webapp_init_data
 from fastapi import Depends, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
 
 from app.instances import app, bot
 from app.core.config import (
@@ -120,6 +120,12 @@ async def miniapp_page():
     return FileResponse("app/web/miniapp.html", headers={"Cache-Control": "no-cache"})
 
 
+@app.get("/terms")
+async def terms_page():
+    from app.core import terms
+    return HTMLResponse(terms.page(), headers={"Cache-Control": "no-cache"})
+
+
 # ---------------------------------------------------------------- profile / top / wallet
 
 @app.get("/api/app/me")
@@ -132,6 +138,9 @@ async def api_me(u: TgUser = Depends(current_user)):
         total = await conn.fetchval("SELECT COUNT(*) FROM users WHERE is_banned = 0")
         from app.core import rating as rating_mod
         seasonal = await rating_mod.profile(conn, u.id, elo)
+        ban_kind = await conn.fetchval("SELECT ban_reason FROM users WHERE tg_id = $1 AND is_banned = 1", u.id)
+        from app.core import fairplay
+        fp_ack = await fairplay.acked(u.id, conn)
         rows = await conn.fetch(
             """SELECT result, white_tg_id FROM games
                WHERE (white_tg_id=$1 OR black_tg_id=$1) AND COALESCE(is_bot_game, FALSE) = FALSE
@@ -159,6 +168,7 @@ async def api_me(u: TgUser = Depends(current_user)):
         "ok": True, "id": u.id, "name": u.name, "elo": elo,
         "position": int(pos or 0) + 1, "players": int(total or 0),
         "balance_cents": bal, "locked_cents": locked,
+        "held_cents": await __import__("app.core.escrow", fromlist=["x"]).held_cents(u.id),
         "games": games, "wins": wins, "draws": draws, "losses": games - wins - draws,
         "win_streak": streak, "rating_pool": get_rating_pool(elo),
         **seasonal,   # level, calibration, season, awards, season_history
@@ -166,6 +176,8 @@ async def api_me(u: TgUser = Depends(current_user)):
         "limits": {"min_deposit_cents": MIN_DEPOSIT_CENTS, "min_withdraw_cents": MIN_WITHDRAW_CENTS,
                    "min_stake_cents": MIN_STAKE_CENTS, "commission_bps": COMMISSION_BPS},
         "ban": await ban_reason(u.id),
+        "ban_kind": ban_kind,   # "cheat" — заблокирован за читы
+        "fairplay_ack": bool(fp_ack),   # есть 18, условия и правила честной игры приняты (иначе перед игрой на деньги — экран правил)
         "trust": await __import__("app.core.trust", fromlist=["x"]).status(u.id),
         "bot_username": bh.BOT_USERNAME or "",
         "is_admin": bh._is_admin(u.id),
@@ -174,12 +186,15 @@ async def api_me(u: TgUser = Depends(current_user)):
 
 @app.get("/api/app/top")
 async def api_top(scope: str = "all", u: TgUser = Depends(current_user)):
+    from app.core import rating as rating_mod
     conn = await db_connect()
     try:
         if scope == "season":
             rows = await conn.fetch(
-                """SELECT tg_id, username, elo FROM users WHERE is_banned = 0 AND COALESCE(season_games, 0) > 0
-                     AND COALESCE(placement_left, 0) = 0 ORDER BY elo DESC LIMIT 20""")
+                """SELECT tg_id, username, elo FROM users WHERE is_banned = 0 AND COALESCE(season_games, 0) >= $1
+                     AND COALESCE(placement_left, 0) = 0
+                     ORDER BY elo DESC, COALESCE(season_wins, 0) DESC, COALESCE(season_peak, elo) DESC, tg_id LIMIT 20""",
+                rating_mod.SEASON_MIN_GAMES)   # те же правила, что и в итогах сезона
         elif scope == "week":
             rows = await conn.fetch(
                 """SELECT u.tg_id, u.username, u.elo FROM users u
@@ -279,6 +294,12 @@ async def _check_stake(uid: str, stake: int):
         left = await calibration_left(uid)
         if left:
             return fail("calibration_required", played=PLACEMENT_GAMES - left, of=PLACEMENT_GAMES)
+        from app.core import fairplay
+        if not await fairplay.acked(uid):
+            return fail(fairplay.ACK_ERROR)
+        from app.core import links
+        if await links.money_block(uid):
+            return fail("linked_banned", 403)
         top = await trust.max_stake(uid)
         if stake > top:
             return fail("stake_limit", max_cents=top)
@@ -556,6 +577,14 @@ async def api_admin_overview(a: TgUser = Depends(admin_user)):
     return await admin_ops.overview()
 
 
+@app.post("/api/app/admin/backup")
+async def api_admin_backup(a: TgUser = Depends(admin_user)):
+    """Снять копию базы сейчас: зашифрованный файл придёт владельцу в чат с ботом."""
+    from app.core import backup
+    print(f"[Admin] {a.id} запустил копию базы")
+    return _out(await backup.run("manual"))
+
+
 @app.get("/api/app/admin/players")
 async def api_admin_players(q: str = "", a: TgUser = Depends(admin_user)):
     return await admin_ops.find_players(q)
@@ -635,6 +664,194 @@ async def api_admin_report_resolve(rid: int, body: ReportResolveIn, a: TgUser = 
     return _out(res, 409)
 
 
+class HoldIn(BaseModel):
+    action: str   # pay | refund
+
+
+class DeviceIn(BaseModel):
+    device_id: str = ""
+
+
+@app.post("/api/app/device")
+async def api_device(body: DeviceIn, request: Request, u: TgUser = Depends(current_user)):
+    """Приложение открыто: запоминаем устройство и сеть (только хэши) — для поиска вторых аккаунтов."""
+    from app.core import links
+    from app.middleware.rate_limit import client_ip
+    await links.record(u.id, body.device_id, client_ip(request))
+    return {"ok": True}
+
+
+@app.post("/api/app/admin/player/{tg_id}/links/clear")
+async def api_admin_links_clear(tg_id: str, a: TgUser = Depends(admin_user)):
+    from app.core import links
+    return await links.clear(tg_id, a.id)
+
+
+# ---------------------------------------------------------------- свои партии и разбор ошибок
+
+@app.get("/api/app/games")
+async def api_games(page: int = 0, u: TgUser = Depends(current_user)):
+    from app.core import history
+    return await history.games(u.id, page)
+
+
+@app.get("/api/app/games/{match_id}")
+async def api_game(match_id: str, u: TgUser = Depends(current_user)):
+    from app.core import history
+    return _out(await history.game(u.id, match_id))
+
+
+@app.get("/api/app/games/{match_id}/review")
+async def api_game_progress(match_id: str, u: TgUser = Depends(current_user)):
+    from app.core import history
+    return _out(await history.progress(u.id, match_id))
+
+
+@app.post("/api/app/games/{match_id}/review")
+async def api_game_review(match_id: str, u: TgUser = Depends(current_user)):
+    from app.core import history
+    return _out(await history.request(u.id, match_id))
+
+
+# ---------------------------------------------------------------- задачи дня
+
+class PuzzleIn(BaseModel):
+    id: str = Field(max_length=20)
+    train: bool = False          # клетка тренировки, а не задача дня
+
+
+class PuzzleMoveIn(PuzzleIn):
+    uci: str = Field(max_length=5)
+
+
+class PuzzleHintIn(PuzzleIn):
+    level: int = 1
+
+
+class RetryIn(BaseModel):
+    ply: int
+    uci: str = Field(max_length=5)
+
+
+@app.post("/api/app/games/{match_id}/try")
+async def api_game_try(match_id: str, body: RetryIn, u: TgUser = Depends(current_user)):
+    from app.core import history
+    return _out(await history.retry(u.id, match_id, body.ply, body.uci))
+
+
+@app.get("/api/app/puzzles")
+async def api_puzzles(u: TgUser = Depends(current_user)):
+    from app.core import puzzles
+    return await puzzles.daily(u.id)
+
+
+@app.post("/api/app/puzzles/move")
+async def api_puzzle_move(body: PuzzleMoveIn, u: TgUser = Depends(current_user)):
+    from app.core import puzzles
+    return _out(await puzzles.move(u.id, body.id, body.uci, body.train))
+
+
+@app.post("/api/app/puzzles/hint")
+async def api_puzzle_hint(body: PuzzleHintIn, u: TgUser = Depends(current_user)):
+    from app.core import puzzles
+    return _out(await puzzles.hint(u.id, body.id, body.level, body.train))
+
+
+@app.post("/api/app/puzzles/show")
+async def api_puzzle_show(body: PuzzleIn, u: TgUser = Depends(current_user)):
+    from app.core import puzzles
+    return _out(await puzzles.show(u.id, body.id, body.train))
+
+
+@app.get("/api/app/trainer")
+async def api_trainer(u: TgUser = Depends(current_user)):
+    from app.core import puzzles
+    return await puzzles.trainer(u.id)
+
+
+@app.get("/api/app/trainer/{n}")
+async def api_trainer_open(n: int, again: bool = False, u: TgUser = Depends(current_user)):
+    from app.core import puzzles
+    return _out(await puzzles.train_open(u.id, n, again))
+
+
+class AckIn(BaseModel):
+    adult: bool = False
+    terms: bool = False
+
+
+@app.post("/api/app/fairplay/ack")
+async def api_fairplay_ack(body: AckIn, u: TgUser = Depends(current_user)):
+    """Игрок сам отметил обе галочки: есть 18 лет и согласен с условиями."""
+    from app.core import fairplay
+    if not body.adult:
+        return fail("adult_required")
+    if not body.terms:
+        return fail("terms_required")
+    return await fairplay.ack(u.id)
+
+
+@app.get("/api/app/fairplay")
+async def api_fairplay(u: TgUser = Depends(current_user)):
+    """Честная игра: сколько заблокировано за читы и сколько возвращено игрокам (без имён)."""
+    from app.core import fairplay
+    return await fairplay.stats(7)
+
+
+@app.get("/api/app/admin/fairplay")
+async def api_admin_fairplay(a: TgUser = Depends(admin_user)):
+    from app.core import fairplay
+    s = await fairplay.stats(7)
+    return {**s, "text": fairplay.post_text(s), "channel": fairplay.CHANNEL or None}
+
+
+@app.post("/api/app/admin/fairplay/post")
+async def api_admin_fairplay_post(a: TgUser = Depends(admin_user)):
+    from app.core import fairplay
+    return _out(await fairplay.post_now(), 409)
+
+
+class PunishIn(BaseModel):
+    days: int = 30
+
+
+@app.get("/api/app/admin/player/{tg_id}/punish")
+async def api_admin_punish_preview(tg_id: str, days: int = 30, a: TgUser = Depends(admin_user)):
+    """Что будет при наказании за читы: кому сколько вернётся, сколько изъять."""
+    from app.core import punish
+    return _out(await punish.preview(tg_id, max(1, min(int(days), 365))), 404)
+
+
+@app.post("/api/app/admin/player/{tg_id}/punish")
+async def api_admin_punish(tg_id: str, body: PunishIn, a: TgUser = Depends(admin_user)):
+    from app.core import punish
+    res = await punish.execute(tg_id, a.id, max(1, min(int(body.days), 365)))
+    if res.get("ok"):
+        print(f"[Admin] {a.id} наказал {tg_id} за читы")
+    return _out(res, 409)
+
+
+@app.get("/api/app/admin/holds")
+async def api_admin_holds(a: TgUser = Depends(admin_user)):
+    from app.core import escrow
+    return await escrow.list_review()
+
+
+@app.post("/api/app/admin/holds/{match_id}")
+async def api_admin_hold_decide(match_id: str, body: HoldIn, a: TgUser = Depends(admin_user)):
+    from app.core import escrow
+    res = await escrow.decide(match_id, body.action, a.id)
+    if res.get("ok"):
+        print(f"[Admin] {a.id}: выигрыш по партии {match_id} — {body.action}")
+    return _out(res)
+
+
+@app.get("/api/app/admin/collusion")
+async def api_admin_collusion(a: TgUser = Depends(admin_user)):
+    from app.core import escrow
+    return {"ok": True, "items": await escrow.scan_pairs()}
+
+
 @app.get("/api/app/admin/ml")
 async def api_admin_ml(a: TgUser = Depends(admin_user)):
     return await ml_detector.status()
@@ -661,12 +878,13 @@ class TournamentIn(BaseModel):
     announce: bool = False
     verified_only: bool = False
     league: Optional[str] = None
+    start_at: Optional[str] = None   # точная дата и время старта, ISO в UTC
 
 
 @app.post("/api/app/admin/tournaments")
 async def api_admin_tournament_create(body: TournamentIn, a: TgUser = Depends(admin_user)):
     res = await tournaments.create(a.id, body.title, body.tc, body.entry_cents, body.max_players, body.start_in_min, body.announce,
-                                   body.verified_only, body.league)
+                                   body.verified_only, body.league, body.start_at)
     if res.get("ok"):
         print(f"[Admin] {a.id} создал турнир {res['id']} «{body.title}» (Mini App)")
     return _out(res)

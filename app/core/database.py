@@ -465,7 +465,10 @@ async def _run_db_migration():
             await conn.execute("ALTER TABLE games ADD COLUMN total_blur_sec_b REAL DEFAULT 0.0")
 
         # Античит: данные Stockfish по каждому ходу и штрафы за затягивание
-        for col, ddl in (('eval_before', 'INTEGER'), ('legal_moves', 'INTEGER'), ('best_match', 'BOOLEAN')):
+        # top3 — ход из трёх лучших у движка; gap — насколько лучший ход лучше второго;
+        # only_move — «единственный ход» в непростой позиции (см. analysis.hard_only_move)
+        for col, ddl in (('eval_before', 'INTEGER'), ('legal_moves', 'INTEGER'), ('best_match', 'BOOLEAN'),
+                         ('top3', 'BOOLEAN'), ('gap', 'INTEGER'), ('only_move', 'BOOLEAN')):
             if not await column_exists('game_moves', col):
                 print(f"[DB Migration] ... ♟ Добавляю '{col}' в game_moves")
                 await conn.execute(f"ALTER TABLE game_moves ADD COLUMN {col} {ddl}")
@@ -496,6 +499,25 @@ async def _run_db_migration():
             if not await column_exists('users', col):
                 await conn.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
         await conn.execute("ALTER TABLE users ALTER COLUMN placement_left SET DEFAULT 10")  # новые игроки калибруются
+        # Причина бана («cheat» — наказан за читы: видно в профиле) и когда
+        for col, ddl in (("ban_reason", "TEXT"), ("banned_at", "TIMESTAMPTZ")):
+            if not await column_exists('users', col):
+                await conn.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
+        # Очередь разбора: сколько раз пробовали и когда взяли в работу (зависшие после перезапуска берутся заново)
+        for col, ddl in (("attempts", "INTEGER NOT NULL DEFAULT 0"), ("started_at", "TIMESTAMPTZ")):
+            if not await column_exists('analysis_queue', col):
+                await conn.execute(f"ALTER TABLE analysis_queue ADD COLUMN {col} {ddl}")
+        # Когда игрок принял правила честной игры (экран перед первой игрой на деньги)
+        if not await column_exists('users', 'fairplay_ack_at'):
+            await conn.execute("ALTER TABLE users ADD COLUMN fairplay_ack_at TIMESTAMPTZ")
+        # Условия игры и возраст 18+ (app/core/terms.py): какую версию игрок подтвердил и когда
+        for col, ddl in (("terms_version", "INTEGER NOT NULL DEFAULT 0"), ("terms_ack_at", "TIMESTAMPTZ")):
+            if not await column_exists('users', col):
+                await conn.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
+        # Калибровка хоть раз пройдена: перекалибровка после сброса сезона не закрывает игру на деньги
+        if not await column_exists('users', 'calibrated_once'):
+            await conn.execute("ALTER TABLE users ADD COLUMN calibrated_once BOOLEAN NOT NULL DEFAULT FALSE")
+            await conn.execute("UPDATE users SET calibrated_once = TRUE WHERE COALESCE(placement_left, 0) = 0")
         await conn.execute("ALTER TABLE users ALTER COLUMN elo SET DEFAULT 1000")
         for col, ddl in (("white_elo_delta", "INTEGER"), ("black_elo_delta", "INTEGER"), ("elo_note", "TEXT")):
             if not await column_exists('games', col):
@@ -509,6 +531,22 @@ async def _run_db_migration():
         await conn.execute("""CREATE TABLE IF NOT EXISTS user_awards (
             tg_id TEXT NOT NULL, code TEXT NOT NULL, title TEXT, season_number INTEGER NOT NULL DEFAULT 0,
             created_at TIMESTAMPTZ DEFAULT NOW(), PRIMARY KEY (tg_id, code, season_number))""")
+        from app.core.escrow import ensure_schema as _escrow_schema
+        await _escrow_schema(conn)
+        from app.core.links import ensure_schema as _links_schema
+        await _links_schema(conn)
+        from app.core.history import ensure_schema as _history_schema
+        await _history_schema(conn)
+        from app.core.puzzles import ensure_schema as _puzzles_schema
+        await _puzzles_schema(conn)
+        # Чем закончилась партия (resign, checkmate, timeout…): «сдался в выигранной позиции» — признак сговора
+        if not await column_exists('games', 'end_reason'):
+            await conn.execute("ALTER TABLE games ADD COLUMN end_reason TEXT")
+        # Проверка во время партии: сколько своего хода игрок был вне игры и как быстро сходил после возвращения
+        if not await column_exists('game_moves', 'away_ms'):
+            await conn.execute("ALTER TABLE game_moves ADD COLUMN away_ms INTEGER")
+        if not await column_exists('game_moves', 'back_ms'):
+            await conn.execute("ALTER TABLE game_moves ADD COLUMN back_ms INTEGER")
         if not await column_exists('tournaments', 'league'):
             await conn.execute("ALTER TABLE tournaments ADD COLUMN league TEXT")
         if not await column_exists('tournaments', 'verified_only'):
