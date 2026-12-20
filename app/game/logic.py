@@ -398,12 +398,14 @@ async def _finalize_game(match: Match, result: str, reason_suffix: str = "", bot
             try:
                 moves_data = [
                     # ❗️ ИЗМЕНЕНИЕ: executemany ожидает кортежи
-                    (m['match_id'], m['tg_id'], m['color'], m['move_number'], m['move_san'], m['duration_ms'])
+                    (m['match_id'], m['tg_id'], m['color'], m['move_number'], m['move_san'], m['duration_ms'],
+                     m.get('away_ms'), m.get('back_ms'))
                     for m in match.move_times
                 ]
                 # ❗️ SQL ИЗМЕНЕНИЕ: '?' -> '$N'
                 await conn_mv.executemany(
-                    "INSERT INTO game_moves (match_id, tg_id, color, move_number, move_san, duration_ms) VALUES ($1, $2, $3, $4, $5, $6)",
+                    "INSERT INTO game_moves (match_id, tg_id, color, move_number, move_san, duration_ms, away_ms, back_ms) "
+                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
                     moves_data
                 )
                 print(f"[Finalize] Сохранено {len(moves_data)} записей о времени ходов для матча {match.id}.")
@@ -452,7 +454,7 @@ async def _finalize_game(match: Match, result: str, reason_suffix: str = "", bot
                 else:
                     print(f"[AntiCheat L2] Матч {match.id} короткий ({move_count} ходов, {reason_suffix}). CPL-анализ пропущен.")
 
-        # 3. Рассчитываем ставки (Wallet)
+        # 3. Рассчитываем ставки (Wallet) — одной транзакцией (app/core/wallet.py settle_match)
         conn_wlt = await db_connect()
         try:
             # ✅ БЛОКИРУЕМ строку для предотвращения race condition
@@ -473,34 +475,19 @@ async def _finalize_game(match: Match, result: str, reason_suffix: str = "", bot
                     fee = 1  # Минимальная комиссия 1 цент
                 winner_payout = total_pot - fee - stake  # Чистый выигрыш
 
-                if result == "white":
-                    # 1. Разблокируем ставку белых (возврат своей ставки)
-                    await wallet_unlock(match.white_tg, stake, match.id, "stake_release_winner")
-                    # 2. Добавляем выигрыш (весь банк минус комиссия минус своя ставка)
-                    await wallet_adjust(match.white_tg, winner_payout, "game_win", f"win {match.id}", match.id)
-                    # 3. Ставка черных сгорает - вычитаем из locked_cents напрямую
-                    await wallet_locked_deduct(match.black_tg, stake, match.id, f"loss {match.id}")
-
-                elif result == "black":
-                    # 1. Разблокируем ставку черных (возврат своей ставки)
-                    await wallet_unlock(match.black_tg, stake, match.id, "stake_release_winner")
-                    # 2. Добавляем выигрыш (весь банк минус комиссия минус своя ставка)
-                    await wallet_adjust(match.black_tg, winner_payout, "game_win", f"win {match.id}", match.id)
-                    # 3. Ставка белых сгорает - вычитаем из locked_cents напрямую
-                    await wallet_locked_deduct(match.white_tg, stake, match.id, f"loss {match.id}")
-
-                else:
-                    # Ничья - возвращаем обоим их ставки без комиссии
-                    await wallet_unlock(match.white_tg, stake, match.id, "stake_release_draw")
-                    await wallet_unlock(match.black_tg, stake, match.id, "stake_release_draw")
-
-                # ❗️ SQL ИЗМЕНЕНИЕ: '?' -> '$1'
-                await conn_wlt.execute("UPDATE games SET settled=1 WHERE match_id=$1", match.id)
-                from app.core import trust
-                await trust.add_wagered(conn_wlt, [match.white_tg, match.black_tg], stake)
-                print(f"[WALLET] Матч {match.id} рассчитан. stake={stake}, fee={fee}, result={result}")
+                from app.core.wallet import settle_match
+                if await settle_match(match.id, match.white_tg, match.black_tg, result, stake, fee):
+                    print(f"[WALLET] Матч {match.id} рассчитан. stake={stake}, fee={fee}, result={result}")
         except Exception as e:
-            print(f"[WALLET] Ошибка выплаты по матчу {match.id}: {e}")
+            print(f"[WALLET] !!! Ошибка расчёта по матчу {match.id}: {e}")
+            try:
+                from app.core.config import ADMIN_TG_ID
+                if ADMIN_TG_ID and bot_instance:
+                    await bot_instance.send_message(int(ADMIN_TG_ID),
+                        f"⚠️ <b>Ставки партии {match.id} не рассчитаны</b>: {e}\nДеньги остались замороженными — проверьте игроков "
+                        f"{match.white_tg} и {match.black_tg} в админке.")
+            except Exception:
+                pass
         finally:
             await db_release(conn_wlt)
 
@@ -539,12 +526,15 @@ async def _finalize_game(match: Match, result: str, reason_suffix: str = "", bot
                 await conn_res.execute(
                     """UPDATE games SET 
                        pgn=$1, result=$2, ts_end=NOW(), 
-                       total_blur_sec_w=$3, total_blur_sec_b=$4 
+                       total_blur_sec_w=$3, total_blur_sec_b=$4, end_reason=$6
                        WHERE match_id=$5""", 
                     game_pgn, result, 
                     match.total_blur_duration.get('w', 0.0), 
                     match.total_blur_duration.get('b', 0.0), 
-                    match.id
+                    match.id,
+                    {"(мат)": "checkmate", "(пат)": "stalemate", "(сдался)": "resign", "(по соглашению)": "draw",
+                     "(по времени)": "timeout", "(покинул игру)": "left", "(не подключился)": "noshow"}.get(
+                        reason_suffix.strip(), reason_suffix.strip()[:40] or None)
                 )
         except Exception as e:
             print(f"[Finalize] Ошибка сохранения результатов: {e}")
@@ -593,17 +583,17 @@ async def _finalize_game(match: Match, result: str, reason_suffix: str = "", bot
                     payload = json.dumps({
                         "type": "ended",
                         "reason": reason_code, "result": result, "is_bot_game": bool(is_bot_game),
-                        "payout": payout_w,
+                        "payout": payout_w, "payout_held": payout_w > 0,
                         "new_balance": balance_w,
-                        "elo_delta": elo_res.get("white"), "elo_note": "; ".join(elo_res.get("notes") or [])
+                        "elo_delta": elo_res.get("white"), "elo_note": "; ".join(elo_res.get("white_notes") or elo_res.get("notes") or [])
                     })
                 elif ws_uid == match.black_tg:
                     payload = json.dumps({
                         "type": "ended",
                         "reason": reason_code, "result": result, "is_bot_game": bool(is_bot_game),
-                        "payout": payout_b,
+                        "payout": payout_b, "payout_held": payout_b > 0,
                         "new_balance": balance_b,
-                        "elo_delta": elo_res.get("black"), "elo_note": "; ".join(elo_res.get("notes") or [])
+                        "elo_delta": elo_res.get("black"), "elo_note": "; ".join(elo_res.get("black_notes") or elo_res.get("notes") or [])
                     })
                 else:
                     payload = json.dumps({"type": "ended", "reason": reason_code, "result": result})
@@ -649,6 +639,8 @@ async def _finalize_game(match: Match, result: str, reason_suffix: str = "", bot
                     if not tg_id or tg_id == "BOT" or presence.on_game_page(match, tg_id):
                         continue
                     money = f" · {'+' if payout > 0 else '−'}${abs(payout) / 100:.2f}" if payout else ""
+                    if payout > 0:
+                        money += " (на проверке — придёт через пару минут)"
                     rating = "" if is_bot_game else f"\nРейтинг: <b>{await get_rating(tg_id)}</b> ({delta:+})"
                     try:
                         await bot_instance.send_message(
