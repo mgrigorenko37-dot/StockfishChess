@@ -7,6 +7,8 @@
 Начисление за партию (только с людьми; партии с ботом рейтинг не меняют):
 • ±25 с равным соперником (K = 50 в формуле Эло), с сильным — больше, со слабым — меньше;
 • калибровка — первые 10 партий сезона: вдвое больше, но не больше ±60;
+• сильный новичок: от 5 партий, 80% побед в последних 10 и сила по дебюту и ритму заметно выше рейтинга —
+  победа даёт до +150 (в сутки до +600), пока рейтинг не подойдёт к его силе. Любое подозрение античита это отключает;
 • тот же соперник за сутки: 2-я партия — 50%, 3-я — 25%, дальше 0 (накрутка со «вторым аккаунтом»);
 • партия короче двух ходов каждого — без рейтинга;
 • не больше +150 ELO в сутки после калибровки (до 10-го уровня — не быстрее недели).
@@ -29,6 +31,16 @@ PLACEMENT_GAMES = 10
 PLACEMENT_MULT = 2
 PLACEMENT_CAP = 60
 DAILY_GAIN_CAP = 150
+# Сильный игрок с низким рейтингом: чтобы не обыгрывал новичков десятками партий
+CLIMB_MULT = 4
+CLIMB_CAP = 150            # за одну победу
+CLIMB_DAILY_CAP = 600
+CLIMB_GAP = 150            # до цели должно быть не меньше
+CLIMB_MARGIN = 150         # цель ниже оценки силы на её погрешность
+CLIMB_MIN_GAMES = 5
+CLIMB_MIN_OPPONENTS = 3    # иначе рейтинг накрутят со вторым аккаунтом
+CLIMB_WINRATE = 0.8
+CLIMB_NOTE = "вы играете сильнее своего рейтинга — он растёт быстрее"
 SAME_OPPONENT = [1.0, 0.5, 0.25]   # 1-я, 2-я, 3-я партия за сутки с тем же соперником, дальше 0
 MIN_PLIES = 4
 SEASON_MONTHS = 3
@@ -86,6 +98,21 @@ def adjust(delta: float, *, placement: bool, repeat_index: int, gained_today: in
     return d, notes
 
 
+def climb(raw: float, *, elo: int, strength: Optional[int], suspicion: int, form: List[Tuple[str, float]],
+          repeat_index: int, gained_today: int) -> int:
+    """Прибавка сильному новичку за победу (0 — обычный расчёт). form — последние партии до этой: (соперник, очки)."""
+    from app.core.anticheat_rules import REVIEW_SCORE
+    if strength is None or suspicion >= REVIEW_SCORE or len(form) < CLIMB_MIN_GAMES:
+        return 0
+    target = strength - CLIMB_MARGIN
+    if target < elo + CLIMB_GAP or len({o for o, _ in form}) < CLIMB_MIN_OPPONENTS:
+        return 0
+    if sum(s for _, s in form) / len(form) < CLIMB_WINRATE:
+        return 0
+    mult = SAME_OPPONENT[repeat_index] if repeat_index < len(SAME_OPPONENT) else 0.0
+    return max(0, int(min(min(CLIMB_CAP, raw * CLIMB_MULT) * mult, CLIMB_DAILY_CAP - gained_today, target - elo)))
+
+
 def soft_reset(elo: int, season_games: int, winrate: Optional[float]) -> int:
     keep = RESET_KEEP if season_games >= RESET_ACTIVE_GAMES else RESET_KEEP_INACTIVE
     if winrate is not None and season_games >= RESET_ACTIVE_GAMES:
@@ -104,7 +131,8 @@ async def apply_game(match_id: str, white: str, black: str, result: str, plies: 
     try:
         async with conn.transaction():
             rows = {r["tg_id"]: r for r in await conn.fetch(
-                "SELECT tg_id, elo, placement_left FROM users WHERE tg_id = ANY($1::text[]) FOR UPDATE", [white, black])}
+                "SELECT tg_id, elo, placement_left, style_strength, COALESCE(suspicion_score, 0) AS suspicion "
+                "FROM users WHERE tg_id = ANY($1::text[]) FOR UPDATE", [white, black])}
             if white not in rows or black not in rows:
                 return {"ok": False}
             done = await conn.fetchrow("SELECT white_elo_delta, black_elo_delta FROM games WHERE match_id = $1", match_id)
@@ -119,7 +147,7 @@ async def apply_game(match_id: str, white: str, black: str, result: str, plies: 
                    AND result IN ('white','black','draw') AND COALESCE(ts_end, ts_start) > NOW() - INTERVAL '24 hours'
                    AND ((white_tg_id = $2 AND black_tg_id = $3) OR (white_tg_id = $3 AND black_tg_id = $2))
                    AND (white_elo_delta IS NOT NULL)""", match_id, white, black)
-            out, notes = {}, []
+            out, notes, climbed = {}, [], []
             rw, rb = int(rows[white]["elo"]), int(rows[black]["elo"])
             for uid, me, opp, score in ((white, rw, rb, score_w), (black, rb, rw, 1.0 - score_w)):
                 gained = int(await conn.fetchval(
@@ -127,13 +155,21 @@ async def apply_game(match_id: str, white: str, black: str, result: str, plies: 
                        FROM games WHERE (white_tg_id = $1 OR black_tg_id = $1) AND COALESCE(ts_end, ts_start) > NOW() - INTERVAL '24 hours'
                          AND match_id <> $2""", uid, match_id) or 0)
                 placement = int(rows[uid]["placement_left"] or 0) > 0
-                d, n = adjust(raw_delta(me, opp, score), placement=placement, repeat_index=int(repeat or 0), gained_today=max(0, gained))
+                raw = raw_delta(me, opp, score)
+                d, n = adjust(raw, placement=placement, repeat_index=int(repeat or 0), gained_today=max(0, gained))
+                if score == 1.0 and rows[uid]["style_strength"] is not None:
+                    up = climb(raw, elo=me, strength=rows[uid]["style_strength"], suspicion=int(rows[uid]["suspicion"]),
+                               form=await _form(conn, uid, match_id), repeat_index=int(repeat or 0), gained_today=max(0, gained))
+                    if up > d:
+                        d, n = up, [x for x in n if not x.startswith("дневной предел")]
+                        climbed.append(uid)
                 out[uid] = d
                 notes += [x for x in n if x not in notes]
                 win = 1 if score == 1.0 else 0
                 await conn.execute(
                     """UPDATE users SET elo = GREATEST($2, elo + $3),
                          placement_left = GREATEST(0, COALESCE(placement_left, 0) - 1),
+                         calibrated_once = calibrated_once OR COALESCE(placement_left, 0) <= 1,
                          season_games = COALESCE(season_games, 0) + 1, season_wins = COALESCE(season_wins, 0) + $4,
                          season_peak = GREATEST(COALESCE(season_peak, 0), elo + $3)
                        WHERE tg_id = $1""", uid, MIN_ELO, d, win)
@@ -147,7 +183,19 @@ async def apply_game(match_id: str, white: str, black: str, result: str, plies: 
             await delete_cached_rating(uid)
     except Exception:
         pass
-    return {"ok": True, "white": out[white], "black": out[black], "notes": notes}
+    return {"ok": True, "white": out[white], "black": out[black], "notes": notes,
+            "white_notes": notes + [CLIMB_NOTE] * (white in climbed), "black_notes": notes + [CLIMB_NOTE] * (black in climbed)}
+
+
+async def _form(conn, uid: str, match_id: str) -> List[Tuple[str, float]]:
+    """Последние 10 рейтинговых партий игрока до этой: (соперник, очки)."""
+    rows = await conn.fetch(
+        """SELECT CASE WHEN white_tg_id = $1 THEN black_tg_id ELSE white_tg_id END AS opp,
+                  CASE WHEN result = 'draw' THEN 0.5 WHEN (result = 'white') = (white_tg_id = $1) THEN 1.0 ELSE 0.0 END AS s
+           FROM games WHERE (white_tg_id = $1 OR black_tg_id = $1) AND match_id <> $2 AND result IN ('white', 'black', 'draw')
+             AND COALESCE(is_bot_game, FALSE) = FALSE AND white_elo_delta IS NOT NULL
+           ORDER BY COALESCE(ts_end, ts_start) DESC LIMIT 10""", uid, match_id)
+    return [(r["opp"], float(r["s"])) for r in rows]
 
 
 # ---------------------------------------------------------------- игры на деньги
@@ -162,9 +210,12 @@ def stake_elo_limit(wait_sec: float) -> int:
 
 
 async def calibration_left(uid: str) -> int:
+    """Сколько калибровочных партий осталось до игры на деньги. Только для новичков: кто хоть раз прошёл
+    калибровку, после сброса сезона перекалибровывается, но на деньги играть может."""
     conn = await db_connect()
     try:
-        return int(await conn.fetchval("SELECT COALESCE(placement_left, 0) FROM users WHERE tg_id = $1", str(uid)) or 0)
+        return int(await conn.fetchval(
+            "SELECT CASE WHEN calibrated_once THEN 0 ELSE COALESCE(placement_left, 0) END FROM users WHERE tg_id = $1", str(uid)) or 0)
     finally:
         await db_release(conn)
 
@@ -176,7 +227,8 @@ async def stake_block(a: str, b: str) -> Optional[str]:
     conn = await db_connect()
     try:
         rows = {r["tg_id"]: r for r in await conn.fetch(
-            "SELECT tg_id, elo, COALESCE(placement_left, 0) AS pl FROM users WHERE tg_id = ANY($1::text[])", [str(a), str(b)])}
+            "SELECT tg_id, elo, CASE WHEN calibrated_once THEN 0 ELSE COALESCE(placement_left, 0) END AS pl "
+            "FROM users WHERE tg_id = ANY($1::text[])", [str(a), str(b)])}
     finally:
         await db_release(conn)
     if str(a) not in rows or str(b) not in rows:
@@ -210,7 +262,7 @@ async def profile(conn, uid: str, elo: int) -> dict:
     season = await current_season(conn)
     srow = await conn.fetchrow(
         """SELECT COALESCE(placement_left, 0) AS pl, COALESCE(season_games, 0) AS g, COALESCE(season_wins, 0) AS w,
-                  COALESCE(season_peak, elo) AS peak FROM users WHERE tg_id = $1""", uid)
+                  COALESCE(season_peak, elo) AS peak, calibrated_once AS once FROM users WHERE tg_id = $1""", uid)
     awards = await conn.fetch("SELECT code, title, season_number FROM user_awards WHERE tg_id = $1 ORDER BY created_at DESC", uid)
     history = await conn.fetch(
         """SELECT s.number, r.place, r.elo_end, r.level_end, r.peak_elo, r.games, r.wins FROM season_results r
@@ -219,6 +271,8 @@ async def profile(conn, uid: str, elo: int) -> dict:
     return {
         "level": level_info(elo),
         "calibration": {"played": PLACEMENT_GAMES - left, "of": PLACEMENT_GAMES} if left > 0 else None,
+        # на деньги закрыто только новичкам (калибровка ещё ни разу не пройдена)
+        "money_calibration": {"played": PLACEMENT_GAMES - left, "of": PLACEMENT_GAMES} if left > 0 and srow and not srow["once"] else None,
         "season": {**season, "games": int(srow["g"]) if srow else 0, "wins": int(srow["w"]) if srow else 0,
                    "peak": int(srow["peak"] or elo) if srow else elo},
         "awards": [{"code": a["code"], "title": a["title"], "season": a["season_number"]} for a in awards],
@@ -236,9 +290,11 @@ async def current_season(conn=None) -> dict:
         if not s:
             now = datetime.now(timezone.utc)
             num = int(await conn.fetchval("SELECT COALESCE(MAX(number), 0) FROM seasons")) + 1
-            s = await conn.fetchrow(
-                "INSERT INTO seasons (number, starts_at, ends_at, status) VALUES ($1, $2, $3, 'active') RETURNING *",
+            # два запроса одновременно не должны создать два сезона (номер уникален)
+            await conn.execute(
+                "INSERT INTO seasons (number, starts_at, ends_at, status) VALUES ($1, $2, $3, 'active') ON CONFLICT (number) DO NOTHING",
                 num, now, _add_months(now, SEASON_MONTHS))
+            s = await conn.fetchrow("SELECT * FROM seasons WHERE status = 'active' ORDER BY number DESC LIMIT 1")
     finally:
         if own:
             await db_release(conn)
@@ -270,28 +326,38 @@ async def close_season_if_due() -> Optional[dict]:
             players = await conn.fetch(
                 """SELECT tg_id, elo, COALESCE(season_games, 0) AS g, COALESCE(season_wins, 0) AS w, COALESCE(season_peak, elo) AS peak
                    FROM users WHERE COALESCE(is_banned, 0) = 0 AND COALESCE(season_games, 0) >= $1 AND COALESCE(placement_left, 0) = 0
-                   ORDER BY elo DESC""", SEASON_MIN_GAMES)
-            for place, p in enumerate(players, 1):
-                await conn.execute(
-                    """INSERT INTO season_results (season_id, tg_id, place, elo_end, level_end, peak_elo, games, wins)
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING""",
-                    s["id"], p["tg_id"], place, p["elo"], level_of(p["elo"]), p["peak"], p["g"], p["w"])
-                award = AWARDS.get(place) or (("season_top10", "🏅 Топ-10 сезона") if place <= 10 else None)
-                if award:
-                    await conn.execute(
-                        "INSERT INTO user_awards (tg_id, code, title, season_number) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
-                        p["tg_id"], award[0], f"{award[1]} {s['number']}", s["number"])
-            # мягкий сброс всем, кто играл в рейтинг: форма — последние 50 партий
-            everyone = await conn.fetch("SELECT tg_id, elo, COALESCE(season_games, 0) AS g FROM users WHERE elo IS NOT NULL")
+                   ORDER BY elo DESC, COALESCE(season_wins, 0) DESC, COALESCE(season_peak, elo) DESC, tg_id""", SEASON_MIN_GAMES)
+            # Всё — пакетными запросами: при тысячах игроков закрытие занимает секунды,
+            # а не минуты (пока идёт транзакция, рейтинг игроков заблокирован и партии ждут)
+            await conn.executemany(
+                """INSERT INTO season_results (season_id, tg_id, place, elo_end, level_end, peak_elo, games, wins)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING""",
+                [(s["id"], p["tg_id"], place, p["elo"], level_of(p["elo"]), p["peak"], p["g"], p["w"]) for place, p in enumerate(players, 1)])
+            awards = []
+            for place, p in enumerate(players[:10], 1):
+                award = AWARDS.get(place) or ("season_top10", "🏅 Топ-10 сезона")
+                awards.append((p["tg_id"], award[0], f"{award[1]} {s['number']}", s["number"]))
+            await conn.executemany(
+                "INSERT INTO user_awards (tg_id, code, title, season_number) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING", awards)
+            # мягкий сброс всем: форма — доля побед в последних 50 партиях с людьми (одним запросом на всех)
+            everyone = await conn.fetch(
+                """WITH g AS (
+                       SELECT white_tg_id AS uid, result = 'white' AS won, COALESCE(ts_end, ts_start) AS t FROM games
+                        WHERE result IN ('white','black','draw') AND COALESCE(is_bot_game, FALSE) = FALSE AND white_tg_id IS NOT NULL
+                       UNION ALL
+                       SELECT black_tg_id, result = 'black', COALESCE(ts_end, ts_start) FROM games
+                        WHERE result IN ('white','black','draw') AND COALESCE(is_bot_game, FALSE) = FALSE AND black_tg_id IS NOT NULL),
+                     last AS (SELECT uid, won, ROW_NUMBER() OVER (PARTITION BY uid ORDER BY t DESC) AS rn FROM g),
+                     form AS (SELECT uid, COUNT(*) AS n, COUNT(*) FILTER (WHERE won) AS w FROM last WHERE rn <= 50 GROUP BY uid)
+                   SELECT u.tg_id, u.elo, COALESCE(u.season_games, 0) AS g, f.n, f.w
+                   FROM users u LEFT JOIN form f ON f.uid = u.tg_id WHERE u.elo IS NOT NULL""")
+            ids, elos = [], []
             for u in everyone:
-                wr = await conn.fetchrow(
-                    """SELECT COUNT(*) AS n, COUNT(*) FILTER (WHERE (result = 'white' AND white_tg_id = $1) OR (result = 'black' AND black_tg_id = $1)) AS w
-                       FROM (SELECT * FROM games WHERE (white_tg_id = $1 OR black_tg_id = $1) AND result IN ('white','black','draw')
-                             AND COALESCE(is_bot_game, FALSE) = FALSE ORDER BY COALESCE(ts_end, ts_start) DESC LIMIT 50) x""", u["tg_id"])
-                winrate = (int(wr["w"]) / int(wr["n"])) if wr and int(wr["n"]) >= 10 else None
-                await conn.execute(
-                    """UPDATE users SET elo = $2, placement_left = $3, season_games = 0, season_wins = 0, season_peak = $2
-                       WHERE tg_id = $1""", u["tg_id"], soft_reset(int(u["elo"]), int(u["g"]), winrate), PLACEMENT_GAMES)
+                winrate = (int(u["w"]) / int(u["n"])) if u["n"] and int(u["n"]) >= 10 else None
+                ids.append(u["tg_id"]); elos.append(soft_reset(int(u["elo"]), int(u["g"]), winrate))
+            await conn.execute(
+                """UPDATE users SET elo = x.elo, placement_left = $3, season_games = 0, season_wins = 0, season_peak = x.elo
+                   FROM unnest($1::text[], $2::int[]) AS x(tg_id, elo) WHERE users.tg_id = x.tg_id""", ids, elos, PLACEMENT_GAMES)
             await conn.execute("UPDATE seasons SET status = 'finished' WHERE id = $1", s["id"])
             now = datetime.now(timezone.utc)
             await conn.execute("INSERT INTO seasons (number, starts_at, ends_at, status) VALUES ($1, $2, $3, 'active')",
@@ -305,7 +371,8 @@ async def close_season_if_due() -> Optional[dict]:
             await delete_cached_rating(u["tg_id"])
     except Exception as e:
         print(f"[Season] Кэш рейтинга: {e}")
-    await _announce_season(s["number"], notify)
+    import asyncio
+    asyncio.create_task(_announce_season(s["number"], notify))   # тысячи сообщений — не задерживаем закрытие
     return {"closed": s["number"], "ranked": len(notify)}
 
 
