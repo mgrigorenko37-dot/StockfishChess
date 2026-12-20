@@ -280,27 +280,34 @@ let opponentId = null;
 let myUserId = null;
 let disconnectStatusEl = null;
 let disconnectInterval = null;
+let lowTimeWarned = false;   // сигнал «осталось 10 секунд» уже прозвучал
 
-/* Подгон размера доски */
+/* Подгон размера доски. На телефоне доска идёт от края до края без рамки; если не хватает высоты,
+   сначала ужимаем панели (класс compact) и только потом саму доску. */
 function fitBoard() {
   const app = document.querySelector('.app');
-  const hTop = document.getElementById('panel_top')?.offsetHeight || 0;
-  const hStatus = document.querySelector('.status-card')?.offsetHeight || 0;
-  const hBottom = document.getElementById('panel_bottom')?.offsetHeight || 0;
-  const hControls = document.querySelector('.controls')?.offsetHeight || 0;
-  const hHeader = document.querySelector('.g-top')?.offsetHeight || 0;
-  const styles = getComputedStyle(app);
-  const pad = (parseFloat(styles.paddingTop) || 0) + (parseFloat(styles.paddingBottom) || 0);
-  const gap = 8 * 4;
+  const el = document.getElementById('board');
+  const phone = window.matchMedia('(max-width: 600px)').matches;
+  const frame = phone ? 0 : 16;   // рамка вокруг доски (padding в style.css)
+  const maxW = phone ? window.innerWidth : Math.min(Math.floor(window.innerWidth * 0.92), 880);
 
-  const freeH = Math.max(120, Math.floor(window.innerHeight - (hHeader + hTop + hStatus + hBottom + hControls + pad + gap + 8 + 2)));
-  const maxW = Math.min(Math.floor(window.innerWidth * 0.92), 880);
-  const size = Math.min(freeH, maxW);
+  const freeHeight = () => {
+    const st = getComputedStyle(app);
+    let used = (parseFloat(st.paddingTop) || 0) + (parseFloat(st.paddingBottom) || 0) + (parseFloat(st.rowGap) || 0) * 5;
+    ['.g-top', '#panel_top', '.status-card', '#panel_bottom', '.controls'].forEach((q) => {
+      used += document.querySelector(q)?.offsetHeight || 0;
+    });
+    return Math.floor(window.innerHeight - used - frame - (phone ? 0 : 6));
+  };
+  app.classList.remove('compact');
+  let freeH = freeHeight();
+  if (phone && freeH < maxW) { app.classList.add('compact'); freeH = freeHeight(); }
+
+  // Клетка — целое число пикселей; chessboard.js отнимает 1px от ширины, поэтому добавляем его
+  const size = Math.floor(Math.max(120, Math.min(freeH, maxW)) / 8) * 8;
   // На широком экране панели игроков и кнопки тянутся по ширине доски
   app.style.maxWidth = Math.max(560, size + 40) + 'px';
-
-  const el = document.getElementById('board');
-  el.style.width = size + 'px';
+  el.style.width = (size + 1) + 'px';
   if (board) board.resize();
 }
 
@@ -366,6 +373,7 @@ function onDragStart (src, piece) {
 
 function onDrop (src, dst) {
   if (isEnded) return 'snapback';
+  const fenBefore = game.fen();
   const move = game.move({from: src, to: dst, promotion: 'q'});
   if (move === null) return 'snapback';
   // Превращение пешки: при выключенном «Автоферзе» спрашиваем фигуру (game-shell.js)
@@ -377,6 +385,7 @@ function onDrop (src, dst) {
       board.position(game.fen());
       sendMove(src, dst, m.promotion || '');
       updateStatus();
+      if (window.ChessSound) window.ChessSound.forMove(fenBefore, game.fen(), game.in_check());
       window.GameShell.haptic('light');
     }, () => board.position(game.fen()));
     return 'snapback';
@@ -384,6 +393,7 @@ function onDrop (src, dst) {
   // move.promotion есть только при превращении пешки
   sendMove(src, dst, move.promotion || '');
   updateStatus();
+  if (window.ChessSound) window.ChessSound.forMove(fenBefore, game.fen(), game.in_check());
   if (window.GameShell) window.GameShell.haptic('light');
 }
 
@@ -463,6 +473,7 @@ function connect() {
 
     if (msg.type === 'game_start' || msg.type === 'game_resume') {
       console.log('[WS] Получен game_start/resume, игра начинается!');
+      if (msg.type === 'game_start' && !isGameLive && !isEnded && window.ChessSound) window.ChessSound.play('start');
       isGameLive = true;
       startMouseTracking();
       clearDisconnectTimer();
@@ -583,7 +594,8 @@ function connect() {
       if (msg.fen && msg.fen !== 'startpos') game.load(msg.fen);
       board.position(game.fen());
       updateStatus();
-      // Вибрация на ход соперника (свой ход уже отработал в onDrop)
+      // Звук и вибрация на ход соперника (свой ход уже отработал в onDrop — позиция та же)
+      if (window.ChessSound && before !== game.fen()) window.ChessSound.forMove(before, game.fen(), game.in_check());
       if (window.GameShell && before !== game.fen() && amPlayer && game.turn() === myColor) {
         window.GameShell.haptic(game.in_check() ? 'warning' : 'soft');
       }
@@ -598,8 +610,33 @@ function connect() {
       clockWhiteEl.textContent = formatTime(msg.white_time);
       clockBlackEl.textContent = formatTime(msg.black_time);
 
+      // Мало времени: один сигнал, когда на своих часах осталось 10 секунд
+      const mine = myColor === 'w' ? msg.white_time : msg.black_time;
+      if (amPlayer && !isEnded && mine != null) {
+        if (mine > 15000) lowTimeWarned = false;
+        else if (mine <= 10000 && mine > 0 && msg.turn === myColor && !lowTimeWarned) {
+          lowTimeWarned = true;
+          if (window.ChessSound) window.ChessSound.play('low');
+          if (window.GameShell) window.GameShell.haptic('warning');
+        }
+      }
+
       clockWhiteEl.classList.toggle('active', msg.turn === 'w');
       clockBlackEl.classList.toggle('active', msg.turn === 'b');
+      return;
+    }
+
+    // Честная игра: вышел из игры во время своего хода в партии на деньги — предупреждаем один раз
+    if (msg.type === 'fairplay_notice') {
+      if (!document.getElementById('fpNotice')) {
+        const n = document.createElement('div');
+        n.id = 'fpNotice'; n.className = 'fp-notice'; n.setAttribute('role', 'alert');
+        n.innerHTML = '<b>👁 Честная игра</b><span></span><button type="button" aria-label="Закрыть">Понятно</button>';
+        n.querySelector('span').textContent = msg.text || '';
+        n.querySelector('button').onclick = () => n.remove();
+        document.body.appendChild(n);
+        try { window.Telegram && Telegram.WebApp && Telegram.WebApp.HapticFeedback.notificationOccurred('warning'); } catch (e) {}
+      }
       return;
     }
 
@@ -652,6 +689,7 @@ function connect() {
       if (msg.payout !== undefined && msg.payout !== 0) {
         if (msg.payout > 0) {
           resultText += `\n💰 Выигрыш: +$${(msg.payout / 100).toFixed(2)}`;
+          if (msg.payout_held) resultText += ' — на проверке, придёт на баланс через пару минут';
         } else {
           resultText += `\n💸 Проигрыш: $${(Math.abs(msg.payout) / 100).toFixed(2)}`;
         }
@@ -979,6 +1017,8 @@ if (matchId) {
 
 window.addEventListener('resize', fitBoard);
 window.addEventListener('orientationchange', fitBoard);
+// Строка статуса стала выше или ниже («Соперник отключился») — кнопки не должны уезжать за экран
+if (window.ResizeObserver) new ResizeObserver(() => requestAnimationFrame(fitBoard)).observe(document.querySelector('.status-card'));
 setTimeout(fitBoard, 0);
 
 // --- ⚠️ БЛОК (ДЕТЕКЦИЯ СМЕНЫ ВКЛАДКИ) ⚠️ ---

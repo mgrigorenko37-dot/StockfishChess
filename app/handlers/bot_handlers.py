@@ -155,6 +155,35 @@ class _NotEnough(Exception):
     """Не хватает денег на ставку при входе по приглашению."""
 
 
+class _LinkBlock(Exception):
+    """Вызов на деньги нельзя принять: второй аккаунт на том же телефоне или связь с заблокированным."""
+
+
+class _NeedAck(Exception):
+    """Игрок ещё не принял правила честной игры — а вызов на деньги."""
+
+
+@router.callback_query(F.data == "fp_ack")
+@router.callback_query(F.data.startswith("fp_ack_j_"))
+async def cb_fairplay_ack(c: types.CallbackQuery):
+    """Игрок принял правила честной игры в чате бота."""
+    from app.core import fairplay
+    await fairplay.ack(str(c.from_user.id))
+    await c.answer("Спасибо! Правила приняты")
+    kb = None
+    if c.data.startswith("fp_ack_j_"):   # пришёл по ссылке-вызову — даём открыть её снова
+        token = c.data[len("fp_ack_j_"):]
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+            text="♟ Принять вызов", url=f"https://t.me/{BOT_USERNAME}?start=join_{token}")]])
+    try:
+        await c.message.edit_text(
+            c.message.html_text.split("\n\nПримите")[0] + "\n\n✅ <b>Правила приняты.</b> " +
+            ("Нажмите «Принять вызов»." if kb else "Теперь повторите: ставка или пополнение откроются."),
+            parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+
+
 def play_keyboard_for(screen: str):
     from app.core.keyboard_policy import play_keyboard
     return play_keyboard("💰 Открыть кошелёк", screen)
@@ -227,6 +256,18 @@ async def on_start_unified(m: types.Message, command: Optional[CommandObject] = 
 
                     stake_cents = int(game_row['stake_cents'] or 0)
                     if stake_cents > 0:
+                        from app.core import fairplay
+                        if not await fairplay.acked(normalize_tg_id(user_id_str), conn):
+                            game_row = None
+                            raise _NeedAck()
+                        from app.core import links
+                        creator = game_row['black_tg_id'] if game_row['white_token'] == token else game_row['white_tg_id']
+                        if await links.money_block(normalize_tg_id(user_id_str), conn):
+                            game_row = None
+                            raise _LinkBlock("linked_banned")
+                        if creator and await links.same_device(conn, creator, normalize_tg_id(user_id_str)):
+                            game_row = None
+                            raise _LinkBlock("same_device")
                         bal = await conn.fetchval("SELECT balance_cents FROM users WHERE tg_id = $1", normalize_tg_id(user_id_str))
                         if int(bal or 0) < stake_cents:
                             low_balance = int(bal or 0)
@@ -262,6 +303,18 @@ async def on_start_unified(m: types.Message, command: Optional[CommandObject] = 
                         await conn.execute("UPDATE games SET black_tg_id = $1, black_token = $3 WHERE match_id = $2", joiner_tg_id, mid, play_token)
                     token = play_token
 
+        except _LinkBlock as e:
+            await m.answer(
+                "⛔️ Этот телефон связан с аккаунтом, заблокированным за нечестную игру. Игра на деньги недоступна.\n"
+                "Если это ошибка (телефон общий с другим человеком) — напишите в поддержку."
+                if str(e) == "linked_banned" else
+                "⛔️ Нельзя играть на деньги против аккаунта с того же телефона. Сыграйте без ставки.")
+            return
+        except _NeedAck:
+            from app.core import fairplay
+            await m.answer(fairplay.RULES_BOT + "\n\nПримите правила — и откройте ссылку-вызов ещё раз.",
+                           parse_mode="HTML", reply_markup=fairplay.ack_keyboard(f"fp_ack_j_{token}"[:64]))
+            return
         except _NotEnough:
             await m.answer(
                 f"❌ Недостаточно средств для ставки {_to_usd(stake_cents)}. Ваш баланс: {_to_usd(low_balance)}.\n"
@@ -706,7 +759,9 @@ async def cb_wallet_start_deposit(m: types.Message, state: FSMContext):
 
 async def create_deposit_request(user_id: str, cents: int) -> dict:
     """Ядро заявки на пополнение (бот и Mini App). С Crypto Pay — сразу счёт на оплату."""
-    from app.core import cryptopay
+    from app.core import cryptopay, fairplay
+    if not await fairplay.acked(user_id):   # сначала 18+ и условия, потом деньги
+        return {"ok": False, "error": fairplay.ACK_ERROR}
     if cryptopay.enabled():
         return await cryptopay.create_deposit(user_id, cents)
     if cents < MIN_DEPOSIT_CENTS:
@@ -751,6 +806,10 @@ async def on_deposit_amount(m: types.Message, state: FSMContext):
 
     await state.clear()
     res = await create_deposit_request(str(m.from_user.id), cents)
+    if res.get("error") == "fairplay_ack_required":
+        from app.core import fairplay
+        await m.answer(fairplay.RULES_BOT, parse_mode="HTML", reply_markup=fairplay.ack_keyboard())
+        return
     if not res.get("ok"):
         await m.answer("Не удалось создать счёт. Попробуйте в приложении: «Кошелёк» → «Пополнить».")
         return
@@ -885,7 +944,9 @@ async def _resolve_wallet_cb(c: types.CallbackQuery, prefix: str, approve: bool)
     res = await admin_ops.resolve_wallet_tx(txid, approve)
     if not res["ok"]:
         msg = {"not_found": "Заявка не найдена", "not_pending": f"Заявка уже обработана ({res.get('current')})",
-               "user_not_found": "Игрок не найден"}.get(res["error"], res["error"])
+               "user_not_found": "Игрок не найден", "already_paid": "Перевод уже прошёл — заявка отмечена выплаченной",
+               "in_progress": "Перевод по этой заявке прямо сейчас уходит — подождите пару минут",
+               "cannot_verify": "Crypto Pay не ответил: нельзя проверить, ушёл ли перевод. Повторите позже"}.get(res["error"], res["error"])
         await c.answer(msg, show_alert=True); return
     mark = {("deposit", True): "✅ Одобрено и зачислено", ("deposit", False): "❌ Отклонено",
             ("withdraw", True): "✅ Выплачено", ("withdraw", False): "❌ Отклонено, сумма возвращена"}[(res["kind"], approve)]
@@ -1073,6 +1134,12 @@ async def create_invite(user_id: str, time_code: str, stake_cents: int) -> dict:
     base_sec, inc_sec, time_name = INVITE_TIME_DATA[time_code]
 
     if stake_cents > 0:
+        from app.core import fairplay
+        if not await fairplay.acked(user_id):
+            return {"ok": False, "error": fairplay.ACK_ERROR}
+        from app.core import links
+        if await links.money_block(user_id):
+            return {"ok": False, "error": "linked_banned"}
         balance, _ = await get_balance(user_id)
         if balance < stake_cents:
             return {"ok": False, "error": "insufficient_funds", "balance_cents": balance}
@@ -1136,7 +1203,10 @@ async def cb_invite_stake(c: types.CallbackQuery):
 
     if not res["ok"]:
         err = res["error"]
-        if err == "bad_time":
+        if err == "fairplay_ack_required":
+            from app.core import fairplay
+            await c.message.edit_text(fairplay.RULES_BOT, parse_mode="HTML", reply_markup=fairplay.ack_keyboard())
+        elif err == "bad_time":
             await c.message.edit_text("❌ Неверный выбор времени. Попробуйте /invite снова.")
         elif err == "insufficient_funds":
             await c.message.edit_text(
@@ -1516,6 +1586,14 @@ async def start_matchmaking_with_stake(message: types.Message, user: types.User,
         from app.core.rating import calibration_left
         if await calibration_left(user_id_str):
             await message.answer("💵 Игры на деньги открываются после 10 калибровочных партий без ставки.")
+            return
+        from app.core import fairplay
+        if not await fairplay.acked(user_id_str):
+            await message.answer(fairplay.RULES_BOT, parse_mode="HTML", reply_markup=fairplay.ack_keyboard())
+            return
+        from app.core import links
+        if await links.money_block(user_id_str):
+            await message.answer("⛔️ Этот телефон связан с аккаунтом, заблокированным за нечестную игру. Игра на деньги недоступна.")
             return
 
     async with _MM_LOCK:
@@ -2051,54 +2129,36 @@ async def handle_setrating_rating(m: types.Message, state: FSMContext):
 
 @router.message(Command("support"))
 async def cmd_support_start(m: types.Message, state: FSMContext):
+    from app.core.keyboard_policy import app_url, open_button
     if not ADMIN_TG_ID:
         await m.answer("К сожалению, функция поддержки не настроена администратором.")
         return
-    await m.answer("💬 Пожалуйста, опишите вашу проблему или вопрос одним сообщением. Я перешлю его Администратору.\n\n(Для отмены введите /cancel)")
+    await m.answer("💬 Опишите вопрос одним сообщением — ответ придёт сюда и в приложение.\n\n"
+                   "Если вопрос о партии, удобнее написать из приложения: там партию можно выбрать из списка.\n\nДля отмены — /cancel",
+                   reply_markup=InlineKeyboardMarkup(inline_keyboard=[[open_button("Открыть поддержку", app_url("support"))]]))
     await state.set_state(FSMStates.waiting_for_support_message)
 
 @router.message(FSMStates.waiting_for_support_message)
 async def handle_support_message(m: types.Message, state: FSMContext):
-    await state.clear()
-    if not ADMIN_TG_ID:
-        await m.answer("Ошибка: не удалось найти администратора.")
+    from app.core import support
+    if (m.text or "").startswith("/"):      # игрок передумал и набрал команду — обращением её не считаем
+        await state.clear()
+        await m.answer("Отменено. Если нужна помощь — /support.")
         return
-
-    user_id_str = str(m.from_user.id)
-    user_name = m.from_user.full_name
-    user_rating = 1200
-
-    conn = await db_connect()
-    try:
-        # ❗️ SQL ИЗМЕНЕНИЕ: '?' -> '$1'
-        user_row = await conn.fetchrow("SELECT username, elo FROM users WHERE tg_id=$1", user_id_str)
-        if user_row:
-            user_name = user_row['username'] or user_name
-            user_rating = user_row['elo']
-    except Exception:
-        pass
-    finally:
-        await db_release(conn)
-
-    admin_text = (
-        f"💬 <b>Новый запрос в поддержку!</b>\n\n"
-        f"**От:** {user_name} ({user_rating} ELO)\n"
-        f"**ID:** <code>{user_id_str}</code>\n"
-        f"--- (Сообщение) ---\n"
-        f"{m.text or m.caption or '(Нет текста)'}" # ❗️ Добавил .caption
-    )
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✍️ Ответить игроку", callback_data=f"support_reply_{user_id_str}")]
-    ])
-
-    try:
-        await bot.send_message(int(ADMIN_TG_ID), admin_text, reply_markup=kb)
-        await m.answer("✅ Ваше сообщение отправлено Администратору. Ожидайте ответа.")
-    except Exception as e:
-        print(f"[Support] Не удалось отправить тикет админу: {e}")
-        await m.answer("Произошла ошибка при отправке сообщения. Попробуйте позже.")
-
+    await state.clear()
+    uid, text = str(m.from_user.id), m.text or m.caption or ""
+    media = bool(m.photo or m.document or m.video or m.voice)
+    res = await support.create(uid, "other", text if len(text.strip()) >= 3 or not media else "(прислал вложение)")
+    if not res["ok"]:
+        await m.answer({"support_limit": "Сегодня обращений уже много. Продолжим завтра.",
+                        "need_text": "Напишите вопрос словами — /support."}.get(res["error"], "Не получилось отправить. Попробуйте позже."))
+        return
+    if media:                               # снимок экрана — прямо админу в чат
+        try:
+            await m.copy_to(int(ADMIN_TG_ID))
+        except Exception as e:
+            print(f"[Support] Вложение к #{res['id']} не передано: {e}")
+    await m.answer(f"✅ Обращение #{res['id']} отправлено. Ответ придёт сюда.")
 
 
 @router.callback_query(F.data.startswith("support_reply_"), StateFilter("*"))
@@ -2106,66 +2166,50 @@ async def cb_support_reply_start(c: types.CallbackQuery, state: FSMContext):
     if not _is_admin(c.from_user.id):
         await c.answer("Это кнопка только для Админа!", show_alert=True)
         return
-
-    target_id = c.data.split("support_reply_")[1]
+    target = c.data.split("support_reply_")[1]      # t12 — обращение №12; просто число — кнопка из старых сообщений
     await state.clear()
-    await state.update_data(support_target_id=target_id)
+    await state.update_data(support_target_id=target)
     await state.set_state(FSMStates.waiting_for_support_reply)
-    await c.message.answer(f"✍️ Введите ваш ответ для пользователя <code>{target_id}</code>.\n\n(Для отмены: /cancel)")
+    await c.message.answer(f"✍️ Напишите ответ {'на обращение #' + target[1:] if target.startswith('t') else 'игроку ' + target}.\n\nДля отмены — /cancel")
     await c.answer("Ожидаю ваш ответ...")
 
 @router.message(FSMStates.waiting_for_support_reply)
 async def handle_support_reply_text(m: types.Message, state: FSMContext):
-    data = await state.get_data()
-    target_id = data.get('support_target_id')
+    from html import escape
+    from app.core import support
+    target = str((await state.get_data()).get("support_target_id") or "")
     await state.clear()
-
-    if not target_id:
-        await m.answer("Ошибка: ID игрока был потерян. Попробуйте заново.")
+    text = (m.text or m.caption or "").strip()
+    if text.startswith("/"):
+        await m.answer("Отменено, ответ не отправлен.")
         return
-
+    if target.startswith("t") and target[1:].isdigit():
+        res = await support.reply(int(target[1:]), text)
+        if not res["ok"]:
+            await m.answer("Ответ пустой — нажмите «Ответить здесь» ещё раз." if res["error"] == "need_text" else "Обращение не найдено.")
+        else:
+            await m.answer("✅ Ответ отправлен." if res["sent"] else "Ответ сохранён в приложении, но в чат не дошёл: игрок заблокировал бота.")
+        return
+    if not target.isdigit() or not text:
+        await m.answer("Ответ не отправлен. Нажмите кнопку ответа ещё раз.")
+        return
     try:
-        await bot.send_message(int(target_id), "**Сообщение от Администратора:**\n\n" + (m.text or m.caption or ''))
-        await m.answer(f"✅ Сообщение успешно отправлено пользователю <code>{target_id}</code>.")
+        await bot.send_message(int(target), "💬 <b>Ответ поддержки</b>\n\n" + escape(text), parse_mode="HTML")
+        await m.answer("✅ Ответ отправлен.")
     except Exception as e:
-        print(f"[Support Reply] Не смог отправить ответ игроку {target_id}: {e}")
-        await m.answer(f"⚠️ **Ошибка!** Не удалось отправить сообщение пользователю <code>{target_id}</code>. (Возможно, он заблокировал бота).")
+        print(f"[Support Reply] Не смог отправить ответ игроку {target}: {e}")
+        await m.answer("Ответ не дошёл: возможно, игрок заблокировал бота.")
 
 # --- Хэндлеры Статики ---
 
 @router.message(Command("tos"))
 async def cmd_tos(m: types.Message):
-    text = (
-        "📜 **Политика Честной Игры (Terms of Service)**\n\n"
-        "Мы верим в честные шахматы. Играя в нашем боте, вы соглашаетесь соблюдать следующие правила.\n\n"
-        "Нарушение этих правил приведет к автоматической блокировке вашего аккаунта (временной или постоянной).\n\n"
-        "--- \n"
-        "🚫 **1. ЗАПРЕЩЕНО: Использование Подсказок (Читерство)**\n\n"
-        "Запрещено использование ЛЮБОЙ внешней помощи во время рейтинговой игры. Это включает, но не ограничивается:\n"
-        "• Шахматными движками (Stockfish, Chess.com, Lichess и т.д.)\n"
-        "• Приложениями для анализа\n"
-        "• Помощью от других игроков\n"
-        "• \"Opening books\" (Дебютными книгами)\n\n"
-        "**Как мы это ловим:** Наша система (CPL-анализ) автоматически проверяет *каждую* игру. Если ваши ходы аномально совпадают с ходами движка, ваш \"Счетчик Подозрений\" будет расти. При достижении порога вы будете забанены навсегда.\n\n"
-        "--- \n"
-        "🚫 **2. ЗАПРЕЩЕНО: Намеренное Затягивание Времени (\"Stalling\")\n\n"
-        "Запрещено намеренно \"зависать\" и не делать ходов, чтобы заставить оппонента ждать.\n\n"
-        "**Как мы это ловим:** Наша система (3-Факторный Детектор) автоматически определяет это.\n"
-        "• Штраф 1: Временный бан на 24 часа.\n"
-        "• Штраф 2: Временный бан на 7 дней.\n"
-        "• Штраф 3: Бан навгда.\n\n"
-        "(Примечание: Если вы *честно* думали в сложной позиции или у вас было мало времени, система НЕ будет считать это нарушением).\n\n"
-        "--- \n"
-        "🚫 **3. ЗАПРЕЩЕНО: Намеренный Выход из Игры**\n\n"
-        "Если вы отключаетесь от игры (закрыли вкладку или пропал интернет), у вас есть **1 минута (60 секунд)**, чтобы вернуться.\n\n"
-        "Если вы не вернетесь, вам будет засчитано **поражение** в этой партии.\n\n"
-        "(Примечание: Мы не баним за это. Но если вы делаете это постоянно, ваш рейтинг ELO быстро упадет).\n\n"
-        "--- \n"
-        "✅ **СОГЛАСИЕ**\n\n"
-        "Начиная игру (start), вы подтверждаете, что прочитали, поняли и приняли эти правила.\n\n"
-        "Для связи с администратором используйте /support."
-    )
-    await m.answer(text)
+    from app.core import terms
+    await m.answer(
+        "📜 <b>Условия игры</b>\n\n"
+        "Возраст, деньги и комиссия, честная игра, споры, ваши данные — на одной странице. "
+        "Играть на деньги можно только с 18 лет.\n\nВопросы — /support.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть условия", url=terms.url())]]))
 
 @router.message(Command("community"))
 async def cmd_community(m: types.Message):
